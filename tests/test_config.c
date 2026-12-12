@@ -31,6 +31,18 @@ void test_config(void) {
     CHECK(doc && strstr(doc, "\"bb_power_mw\": 25"));
     free(doc);
 
+    // Run 57: a save with nothing changed writes nothing (same inode:
+    // INIT_CFG at every link-up used to rewrite the file on flash).
+    struct stat before, after;
+    CHECK(stat(path, &before) == 0);
+    CHECK(cfg_save() == 0);
+    CHECK(stat(path, &after) == 0 && after.st_ino == before.st_ino);
+    cfg_set("bb_power_mw", 999);
+    CHECK(cfg_save() == 0);
+    CHECK(stat(path, &after) == 0 && after.st_ino != before.st_ino);
+    cfg_set("bb_power_mw", 25);
+    CHECK(cfg_save() == 0);
+
     // Known + unknown + duplicate + non-number: applied, last wins.
     put(path, "{ \"bb_power_mw\": 100, \"bb_power_mw\": 200, "
               "\"newer_stock_key\": 7, \"scenes\": \"x\" }");

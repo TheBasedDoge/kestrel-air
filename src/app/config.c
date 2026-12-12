@@ -120,7 +120,27 @@ static void write_settings(FILE *f, const void *unused) {
 
 int cfg_save(void) {
     pthread_mutex_lock(&mtx);
-    int rc = file_replace(CFG_PATH, write_settings, NULL);
+    // Run 57 (flash wear): INIT_CFG at every link-up set the same keys
+    // and this rewrote /factory/fpv_config.json - temp file, fsync,
+    // rename, directory fsync - whether anything had changed or not.
+    // A save whose text is already the file's is no write at all. The
+    // comparison is the exact bytes, so a file the load dropped keys
+    // from (unknown, duplicate, not an object) still differs and is
+    // rewritten as before.
+    char want[4096];
+    FILE *mem = fmemopen(want, sizeof want, "w");
+    int rc = -1;
+    if (mem) {
+        write_settings(mem, NULL);
+        const long n = ftell(mem);
+        if (fclose(mem) == 0 && n > 0 && n < (long)sizeof want) {
+            want[n] = 0;
+            char *have = json_slurp(CFG_PATH);
+            if (have && !strcmp(have, want)) rc = 0;
+            free(have);
+        }
+    }
+    if (rc != 0) rc = file_replace(CFG_PATH, write_settings, NULL);
     pthread_mutex_unlock(&mtx);
     return rc;
 }
