@@ -158,6 +158,11 @@ int camera_pipeline_create(char sensor, short w, short h, char rate, int slices)
     const int want_scaler = w == 960 && h == 540 && !want_binned;
     if (dbg)
         printf("camera: debug540 variant %d at this 540p selection\n", dbg);
+    if (w == 960 && h == 540)
+        printf("camera: 540p discriminator: variant %d binned544 %d sensor %s scaler540 %d; "
+               "expect picture+FOV edges+extent confined (SCALER/ROW-BIN), "
+               "or stall/no-frames fallback to 1080p; return to 1080p must recover\n",
+               dbg, binned544, want_sensor, want_scaler);
     if (want_rowbin) snprintf(want, sizeof(want), "rowbin540p60");
     else if (want_binned) snprintf(want, sizeof(want), "544p60");
     else snprintf(want, sizeof(want), "%dp%d", h, rate);
@@ -183,8 +188,15 @@ int camera_pipeline_create(char sensor, short w, short h, char rate, int slices)
     }
     // TEMPORARY debug540: width-lie params and the BIN GATE bit,
     // written before the encoder starts the pipeline, readbacks
-    // logged. Every 540p create states them, so leaving a variant
-    // (OFF + mode round-trip) restores the normal path exactly.
+    // logged. EVERY create states them, not just 540p: the module
+    // parameters survive a create that needs no driver reload (mode
+    // already matches), so a BIN GATE / WIDTH-LIE experiment used to
+    // leak its binning_filter gate / width_lie into the next 1080p
+    // picture - black with OSD, 720p fine (its reload cleared them),
+    // reset-to-default no help until a reload happened to occur.
+    // Non-540 always restores the normal path exactly: width_lie
+    // off, binning_filter back to the toggle's own state, scaler
+    // pokes back to template defaults.
     if (w == 960 && h == 540) {
         debug540_write("/sys/module/ar_cvisp/parameters/scaler_ratio", debug540_pokes & 3);
         debug540_write("/sys/module/ar_cvisp/parameters/scaler_enable", (debug540_pokes >> 2) & 3);
@@ -192,6 +204,17 @@ int camera_pipeline_create(char sensor, short w, short h, char rate, int slices)
         debug540_write("/sys/module/ar_isp/parameters/width_lie", dbg == 4);
         debug540_write("/sys/module/ar_cvisp/parameters/width_lie", dbg == 4);
         camera_binning_filter_apply(dbg == 2 ? 1 : binning_filter_wanted);
+    } else {
+        debug540_write("/sys/module/ar_cvisp/parameters/scaler_ratio", 0);
+        debug540_write("/sys/module/ar_cvisp/parameters/scaler_enable", 0);
+        debug540_write("/sys/module/ar_cvisp/parameters/scaler_outgeom", 0);
+        debug540_write("/sys/module/ar_isp/parameters/width_lie", 0);
+        debug540_write("/sys/module/ar_cvisp/parameters/width_lie", 0);
+        camera_binning_filter_apply(binning_filter_wanted);
+        if (debug540_variant || binned544)
+            printf("camera: debug540 variant %d / binned544 %d held for next 540p; "
+                   "%dx%d runs the normal path (width_lie off, binning_filter %d)\n",
+                   debug540_variant, binned544, w, h, binning_filter_wanted);
     }
     capture_w = w; capture_h = h;
     // The sensor subdevice node can lag the driver reload (async
@@ -357,6 +380,15 @@ void camera_debug540_set(int variant, int pokes) {
     debug540_write("/sys/module/ar_cvisp/parameters/scaler_ratio", pokes & 3);
     debug540_write("/sys/module/ar_cvisp/parameters/scaler_enable", (pokes >> 2) & 3);
     debug540_write("/sys/module/ar_cvisp/parameters/scaler_outgeom", (pokes >> 4) & 3);
+    // Leaving a variant restores the live bits at once, not at the
+    // next 540p create: WIDTH-LIE's width_lie and BIN GATE's forced
+    // binning_filter must not outlive the menu setting that made
+    // them (stuck-black 1080p after binning play, 2026-12-12).
+    if (!variant) {
+        debug540_write("/sys/module/ar_isp/parameters/width_lie", 0);
+        debug540_write("/sys/module/ar_cvisp/parameters/width_lie", 0);
+        camera_binning_filter_apply(binning_filter_wanted);
+    }
 }
 
 void camera_binning_filter_set(int on) {
