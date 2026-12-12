@@ -28,11 +28,16 @@ void test_protocol(void) {
     CHECK(KA_H_DEPTH == KA_HDR_LEN - 1);
     CHECK(KA_PKT_OVERHEAD == 62);
 
-    // Our ground commands: one each, in order, none reused. Camera Lock
-    // (0x4b) is the last; the next one takes 0x4c.
+    // Our ground commands: one each, none reused (0x50/0x51 are the
+    // air's KA_MSG_INFO/FRAME). Strip Shape (0x55) is the last; the
+    // next one takes 0x56.
     CHECK(KA_CMD_MAX_KBPS == 0x40 && KA_CMD_MAX_BW == 0x41 && KA_CMD_LOGS == 0x42 &&
           KA_CMD_MAX_EXP == 0x43 && KA_CMD_STRIPS == 0x44 && KA_CMD_ANTIFLICKER == 0x45 &&
           KA_CMD_EARLY_STRIP_FRAC == 0x46 && KA_CMD_GENLOCK == 0x47 &&
           KA_CMD_TDD_PHASE == 0x48 && KA_CMD_RING_CAP == 0x49 &&
-          KA_CMD_LINK_PROFILE == 0x4a && KA_CMD_CAM_LOCK == 0x4b);
+          KA_CMD_LINK_PROFILE == 0x4a && KA_CMD_CAM_LOCK == 0x4b &&
+          KA_CMD_RACE == 0x4c && KA_CMD_BINNING_FILTER == 0x4d &&
+          KA_CMD_BINNED544 == 0x4e && KA_CMD_DEBUG540 == 0x4f &&
+          KA_CMD_CODEC_CLOCK == 0x52 && KA_CMD_BITRATE_SHARE == 0x53 &&
+          KA_CMD_RDO_SKIP == 0x54 && KA_CMD_STRIP_SHAPE == 0x55);
 }

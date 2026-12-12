@@ -211,6 +211,42 @@
                                // 0x4c is the next free command (0x40..0x4b
                                // are taken).
 
+#define KA_CMD_RDO_SKIP 0x54 // u8 on (1) or off (0): VIDEO > RDO Skip
+                               // (run 61). 1 sets the Wave5 sequence-init
+                               // rdo_skip open-param bit (fpvOS patch
+                               // 0050, private control 0x1f02) upstream's
+                               // default, where the vendor runs 0:
+                               // rate-distortion optimisation skipped,
+                               // encode cheaper, more bits at the same
+                               // QP (RC pays in QP). lambda_scaling_
+                               // enable stays vendor 0. Sequence-init
+                               // only, so a change recreates the
+                               // encoder channel. Default OFF = vendor
+                               // exactly; starts off every start, only
+                               // the ground's saved setting turns it
+                               // on. An air unit that takes it says
+                               // rdoskip=1 in its info. 0x54 is the next
+                               // free command (0x40..0x53 are taken;
+                               // 0x50/0x51 are KA_MSG_INFO/FRAME).
+#define KA_CMD_STRIP_SHAPE 0x55 // u8 profile: VIDEO > Strip Shape
+                               // (run 61). Per-strip bitrate shares at
+                               // 4 strips: 0 CURRENT (the default,
+                               // row-proportional exactly), 1 MILD
+                               // (weights 750/900/1100/1250 per mille
+                               // on coded rows, renormalised: strip 0
+                               // 28.6% -> 21.8% of bits at 1080p), 2
+                               // STRONG (600/850/1150/1400: strip 0
+                               // 17.6%). Bits move top to bottom at
+                               // constant total: strip 0 is the
+                               // beam-race gate, strip 3 has ~3/4 of
+                               // a panel frame more slack. Live (the
+                               // per-strip bitrate controls), no
+                               // channel recreate; 2/3-strip and
+                               // whole-picture modes stay CURRENT.
+                               // Starts 0 every start. An air unit
+                               // that takes it says stripshape=1 in
+                               // its info. 0x55 is the next free
+                               // command after RDO Skip's 0x54.
 #define KA_CMD_BITRATE_SHARE 0x53 // u32 LE permille: VIDEO > Bitrate
                                // Share, the A/B test setting (run 44).
                                // 0 = CURRENT (the default: today's

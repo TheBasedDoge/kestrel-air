@@ -6,6 +6,7 @@
 #include "video/video.h"
 #include "video/slices.h"
 #include "video/early_floor.h"
+#include "video/strip_shape.h"
 #include "camera/image.h"
 #include "backends/ar9311/camera.h"
 #include "app/state.h"
@@ -125,6 +126,15 @@ static uint64_t enc_sum_us[STRIPS_MAX], enc_max_us[STRIPS_MAX];
 // fast and catches the camera), so the floor calibration reads min.
 static uint64_t enc_min_us[STRIPS_MAX];
 static unsigned enc_pictures;    // whole pictures taken in this window
+// Coded bytes a strip in this window (run 61): the bits read for the
+// RDO Skip / Strip Shape A/Bs - at fixed kbps RC holds mean bytes and
+// pays in QP, so mean/max KB a strip and a picture are what show
+// whether shaping moved the shares and whether RDO Skip spikes
+// pictures into the 1.2x cut. Counted in take_coded() before slice
+// splitting, whole coded picture a strip.
+static uint64_t enc_bytes[STRIPS_MAX], enc_bytes_max[STRIPS_MAX];
+static unsigned long enc_bytes_n[STRIPS_MAX];
+static uint64_t enc_pic_bytes, enc_pic_bytes_max;   // this picture so far; window max
 
 static void enc_timing_reset(void)
 {
@@ -134,9 +144,14 @@ static void enc_timing_reset(void)
     memset(enc_sum_us, 0, sizeof(enc_sum_us));
     memset(enc_max_us, 0, sizeof(enc_max_us));
     memset(enc_min_us, 0, sizeof(enc_min_us));
+    memset(enc_bytes, 0, sizeof(enc_bytes));
+    memset(enc_bytes_max, 0, sizeof(enc_bytes_max));
+    memset(enc_bytes_n, 0, sizeof(enc_bytes_n));
+    enc_pic_bytes = enc_pic_bytes_max = 0;
     enc_pictures = 0;
 }
 static int early_frac_eff_running, early_floor_running;   // the marks' fraction + its floor (below)
+static int rdo_running, shape_running;   // run 61: what this channel runs (below)
 static const char *early_variant_running = "1080p";       // 540 variant class, for the log
 static void enc_timing_submit(int k, uint64_t stamp_us, uint64_t submit_us)
 {
@@ -166,7 +181,9 @@ static void enc_timing_out(unsigned k, uint64_t stamp_us, uint64_t out_us, int p
         break;
     }
     if (!picture_done || ++enc_pictures < ENC_TIMING_PICTURES) return;
-    char mean_s[64], min_s[64], max_s[64]; int mn = 0, mi = 0, mx = 0;
+    char mean_s[64], min_s[64], max_s[64], kb_s[64], kbmax_s[64];
+    int mn = 0, mi = 0, mx = 0, kb = 0, kbm = 0;
+    uint64_t bytes_all = 0;
     for (int s = 0; s < nstrips; s++) {
         mn += snprintf(mean_s + mn, sizeof(mean_s) - (size_t)mn, "%s%.2f", s ? "/" : "",
                        enc_count[s] ? enc_sum_us[s] / 1000.0 / (double)enc_count[s] : 0.0);
@@ -174,20 +191,35 @@ static void enc_timing_out(unsigned k, uint64_t stamp_us, uint64_t out_us, int p
                        enc_min_us[s] / 1000.0);
         mx += snprintf(max_s + mx, sizeof(max_s) - (size_t)mx, "%s%.2f", s ? "/" : "",
                        enc_max_us[s] / 1000.0);
+        kb += snprintf(kb_s + kb, sizeof(kb_s) - (size_t)kb, "%s%.1f", s ? "/" : "",
+                       enc_bytes_n[s] ? enc_bytes[s] / 1024.0 / (double)enc_bytes_n[s] : 0.0);
+        kbm += snprintf(kbmax_s + kbm, sizeof(kbmax_s) - (size_t)kbm, "%s%.1f", s ? "/" : "",
+                        enc_bytes_max[s] / 1024.0);
+        bytes_all += enc_bytes[s];
     }
     // The settings this window ran under ride the line (run 38): a
     // timing window without its Early Strip value, variant and strip
-    // count cannot calibrate anything (round9 section 5).
+    // count cannot calibrate anything (round9 section 5). Run 61
+    // adds rdo/shape and the coded bytes: a window without its RDO
+    // state calibrates nothing either.
     printf("video: strip encode submit->out ms mean %s min %s max %s (%u pictures, "
-           "%dx%d %s strips %d early %d per mille floor %d)\n",
+           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d) "
+           "coded KB/strip mean %s max %s, picture mean %.1f max %.1f\n",
            mean_s, min_s, max_s, enc_pictures, width, height,
            early_variant_running, nstrips, early_frac_eff_running,
-           early_floor_running);
+           early_floor_running, rdo_running, shape_running,
+           kb_s, kbmax_s,
+           enc_pictures ? bytes_all / 1024.0 / (double)enc_pictures : 0.0,
+           enc_pic_bytes_max / 1024.0);
     // The next window's aggregates; the rings keep their in-flight submits.
     memset(enc_count, 0, sizeof(enc_count));
     memset(enc_sum_us, 0, sizeof(enc_sum_us));
     memset(enc_max_us, 0, sizeof(enc_max_us));
     memset(enc_min_us, 0, sizeof(enc_min_us));
+    memset(enc_bytes, 0, sizeof(enc_bytes));
+    memset(enc_bytes_max, 0, sizeof(enc_bytes_max));
+    memset(enc_bytes_n, 0, sizeof(enc_bytes_n));
+    enc_pic_bytes_max = 0;
     enc_pictures = 0;
 }
 
@@ -527,6 +559,8 @@ static int control(int fd, unsigned int id, int value)
 #define V4L2_CID_WAVE5_INTRA_REFRESH_COLUMNS (V4L2_CID_CODEC_BASE | 0x1f00)
 // fpvOS Wave5 0041: the outer quarters' QP over the centre's (Focus Mode).
 #define V4L2_CID_WAVE5_SIDE_QP (V4L2_CID_CODEC_BASE | 0x1f01)
+// fpvOS Wave5 0050: sequence-init rdo_skip (VIDEO > RDO Skip).
+#define V4L2_CID_WAVE5_RDO_SKIP (V4L2_CID_CODEC_BASE | 0x1f02)
 int ar9311_side_qp;          // the encoder has it (known once one is made)
 static int side_qp_now = -1; // what the encoders have now, -1 not set
 static int ir_on, ir_kernel = 1, ir_columns = 1;
@@ -534,14 +568,39 @@ static int ir_period_used;   // run 48: sweep pictures, for the create log
 static int ir_wanted(void) { return env_int("KA_IR", 2) > 0; }
 
 
+// RDO Skip (VIDEO > RDO Skip, KA_CMD_RDO_SKIP, run 61): the Wave5
+// sequence-init rdo_skip open-param bit. OFF (the default) is the
+// vendor value and today's behaviour byte-for-byte - the control is
+// not even set. ON is upstream's default on this IP: RDO skipped,
+// encode cheaper, more bits at the same QP (RC raises QP to hold
+// size). lambda_scaling_enable stays vendor 0, one variable an A/B.
+// Sequence-init only, so a change recreates the channel, as an Early
+// Strip change does. -1 while no command has come, when the env
+// bench override applies. rdo_running (above) is what the channel
+// was created with, after the old-kernel fallback in encoder_create.
+static int rdo_set = -1, rdo_kernel = 1;
+static int rdo_wanted(void) {
+    return (rdo_set >= 0 ? rdo_set : env_int("KA_RDO_SKIP", 0)) != 0;
+}
+// Strip Shape (VIDEO > Strip Shape, KA_CMD_STRIP_SHAPE, run 61):
+// per-strip bitrate profile (video/strip_shape.h). CURRENT (the
+// default) is row-proportional exactly; MILD/STRONG move bits top
+// to bottom at 4 strips. Live through the per-strip bitrate
+// controls, no recreate. -1 while no command has come (env bench
+// override); shape_running is what the channel runs.
+static int shape_set = -1;
+static int shape_profile(void) {
+    return strip_shape_clamp(shape_set >= 0 ? shape_set
+                                            : env_int("KA_STRIP_SHAPE", 0));
+}
+
 // A strip's share of the bitrate: its share of the rows coded (the overlaps
-// counted in each strip that codes them).
+// counted in each strip that codes them), shaped by the Strip Shape
+// profile at 4 strips (CURRENT: the row share exactly).
 static int strip_kbps(int kbps, int k) {
-	if (nstrips < 2) return kbps;
-	unsigned coded = 0;
-	for (int i = 0; i < nstrips; i++) coded += strip[i].h;
-	int v = (int)((int64_t)kbps * strip[k].h / (coded ? coded : 1));
-	return v < 64 ? 64 : v;
+    unsigned rows[STRIPS_MAX];
+    for (int i = 0; i < nstrips; i++) rows[i] = strip[i].h;
+    return strip_shape_kbps(kbps, rows, nstrips, shape_profile(), k);
 }
 
 // One encoder: the whole picture (k 0 alone) or strip k, `kbps` its share.
@@ -613,6 +672,16 @@ static int encoder_create(int k, const char *path, const struct v4l2_format *cf,
 		ar9311_side_qp = ioctl(s->fd, VIDIOC_QUERYCTRL, &q) == 0;
 	}
 	if (control(s->fd, V4L2_CID_MPEG_VIDEO_BITRATE, kbps * 1000)) return -1;
+	// RDO Skip, only when ON: OFF sets nothing, so the default path
+	// is identical to before the toggle existed. A kernel without
+	// fpvOS 0050 refuses on strip 0: vendor for every strip, said
+	// once. A later strip refusing after strip 0 accepted is a
+	// create_fail - inconsistent instances must not stream.
+	if (rdo_running && set_control(s->fd, V4L2_CID_WAVE5_RDO_SKIP, 1)) {
+		if (k) return create_fail("rdo skip on a strip");
+		perror("rdo skip (a kernel without fpvOS's Wave5 patch 0050), vendor rdo_skip 0");
+		rdo_kernel = rdo_running = 0;
+	}
 	if (!k) ir_on = ir_wanted() && ir_kernel;
 	// The band sweeps the encoder's own CTU rows (a strip's in fewer
 	// pictures), or a strip's CTU columns.
@@ -841,15 +910,17 @@ int venc_create(int kbps) {
 		early_frac_running = frac_req;
 		early_frac_eff_running = frac;
 		early_floor_running = floor;
+		rdo_running = rdo_wanted() && rdo_kernel;
+		shape_running = shape_profile();
 		// The settings record (run 38): one line per channel naming
 		// what a bench log's timing windows ran under.
 		printf("video: settings record: %dx%d@%d %s strips %d early requested %d "
 		       "effective %d floor %d per mille whole-row %d, %d kbps "
-		       "max-exp %u us antiflicker %d Hz 3dnr %d\n",
+		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d\n",
 		       width, height, src_fps, early_variant_running, nstrips,
 		       frac_req, frac, floor, nstrips == 1 ? early_row : 0, kbps,
 		       image_max_exposure_us, image_antiflicker_hz(),
-		       cfg_get("cam_3dnr_strength", 1));
+		       cfg_get("cam_3dnr_strength", 1), rdo_running, shape_running);
 	}
 	if (request_buffers(capture_fd, CAPTURE, MMAP)) return -1;
 	for (unsigned int i = 0; i < BUFFERS; i++) {
@@ -885,14 +956,15 @@ int venc_create(int kbps) {
     enc_timing_reset();   // ditto: no submits or aggregates carried over
     enabled=1; warmup=8; progress=mono_us();
     if (nstrips == 1)
-        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), capture stamps %u us late\n",
-               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,capture_lag_us);
+        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d, capture stamps %u us late\n",
+               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,capture_lag_us);
     else {
-        char rows[64]; int at=0;
+        char rows[64], shares[64]; int at=0, sh=0;
         for (int k=0;k<nstrips;k++) at+=snprintf(rows+at,sizeof(rows)-(size_t)at,"%s%u",k?"/":"",strip[k].h);
-        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), capture stamps %u us late\n",
+        for (int k=0;k<nstrips;k++) sh+=snprintf(shares+sh,sizeof(shares)-(size_t)sh,"%s%d",k?"/":"",strip_kbps(kbps,k));
+        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d strip kbps %s, capture stamps %u us late\n",
                width,height,src_fps,kbps,nstrips,rows,strip_ov,
-               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,capture_lag_us);
+               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,shares,capture_lag_us);
     }
     return 0;
 }
@@ -966,6 +1038,16 @@ static int take_coded(uint8_t *dst,uint32_t room,vframe *out) {
         errno=EIO; return recover("encoded frame");
     }
     pic.len=p[0].bytesused-p[0].data_offset; pic.at=0;
+    // Coded bytes for the strip-encode window (run 61), before any
+    // slice splitting: this strip's whole coded picture.
+    enc_bytes[out_strip] += pic.len;
+    if (pic.len > enc_bytes_max[out_strip]) enc_bytes_max[out_strip] = pic.len;
+    enc_bytes_n[out_strip]++;
+    enc_pic_bytes += pic.len;
+    if (out_strip == (unsigned)nstrips - 1) {
+        if (enc_pic_bytes > enc_pic_bytes_max) enc_pic_bytes_max = enc_pic_bytes;
+        enc_pic_bytes = 0;
+    }
     if(pic.len>pic.size) {
         uint8_t *d=realloc(pic.data,pic.len);
         if(!d) { errno=ENOMEM; return recover("coded picture copy"); }
@@ -1301,6 +1383,55 @@ void video_set_early_strip_frac(int frac) {
             __sync_synchronize();
             venc_recreate = 1;
         }
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
+/* RDO Skip, live from the ground (VIDEO > RDO Skip, KA_CMD_RDO_SKIP).
+ * The bit is sequence-init only, so a change to a running channel
+ * recreates it between pictures, as an Early Strip change does; a
+ * change before the channel runs is just kept for the create. Runs
+ * on ground.c's rx_thread; publish under venc_mtx. */
+void video_set_rdo_skip(int on) {
+    on = on ? 1 : 0;
+    pthread_mutex_lock(&venc_mtx);
+    {
+        const int runs = venc_running ? rdo_running : -1;
+        rdo_set = on;
+        if (venc_running && on != runs) {
+            printf("video: rdo skip %s (was %s) - channel recreated\n",
+                   on ? "on" : "off", runs ? "on" : "off");
+            __sync_synchronize();
+            venc_recreate = 1;
+        }
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
+/* Strip Shape, live from the ground (VIDEO > Strip Shape,
+ * KA_CMD_STRIP_SHAPE). Bitrate is already live: re-apply the
+ * per-strip controls at the current total, no recreate, no
+ * keyframe. Before the channel runs it is kept for the create
+ * (strip_kbps reads shape_profile()). Under venc_mtx, as
+ * set_venc_bitrate() is. */
+void video_set_strip_shape(int profile) {
+    profile = strip_shape_clamp(profile);
+    pthread_mutex_lock(&venc_mtx);
+    shape_set = profile;
+    if (venc_running && profile != shape_running) {
+        shape_running = profile;
+        int bad = 0;
+        char shares[64]; int sh = 0;
+        for (int k = 0; k < nstrips; k++) {
+            const int share = strip_kbps(venc_kbps, k);
+            sh += snprintf(shares + sh, sizeof(shares) - (size_t)sh,
+                           "%s%d", k ? "/" : "", share);
+            if (!bad && set_control(strip[k].fd, V4L2_CID_MPEG_VIDEO_BITRATE,
+                                    share * 1000))
+                bad = 1;
+        }
+        printf("video: strip shape %d (%s), strip kbps %s of %d\n", profile,
+               profile == 1 ? "MILD" : profile == 2 ? "STRONG" : "CURRENT",
+               shares, venc_kbps);
+        if (bad) recover("encoder bitrate (strip shape)");
     }
     pthread_mutex_unlock(&venc_mtx);
 }

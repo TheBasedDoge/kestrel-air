@@ -188,6 +188,12 @@ static void send_info(void) {
                             * bench Binned 544 likewise: only the
                             * P1's ISP/sensor have them. */
                            "earlyfrac=1\nbinningfilter=1\nbinned544=1\ndebug540=1\ncodecclock=1\n"
+                           /* RDO Skip / Strip Shape (run 61): only
+                            * the AR9311 Wave5 encoder has them.
+                            * Both start at the vendor/CURRENT
+                            * default; only the ground's saved
+                            * setting moves them. */
+                           "rdoskip=1\nstripshape=1\n"
 #endif
                            ,
                            KA_VERSION, os, radio, u.release, stock,

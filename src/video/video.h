@@ -28,6 +28,10 @@ void video_set_strips(int n);
 void video_set_early_strip_frac(int frac);   // KA_CMD_EARLY_STRIP_FRAC: the early-strip fraction,
 // per mille (0: off, else 400..950; a 540p floor may raise the
 // effective value, logged); a change takes effect at the next picture
+void video_set_rdo_skip(int on);         // KA_CMD_RDO_SKIP: Wave5 rdo_skip (0: vendor, the
+// default; 1: skip RDO, fpvOS 0050); sequence-init only, a change recreates the channel
+void video_set_strip_shape(int profile); // KA_CMD_STRIP_SHAPE: per-strip bitrate profile
+// (0 CURRENT row-proportional, the default; 1 MILD, 2 STRONG, 4 strips only); live
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

@@ -226,6 +226,9 @@ int video_low_delay_lines(void) { return ir_rows() > 0 ? 128 : 64; }
 void video_set_strips(int n) { (void)n; }
 // No early submit on the HiSilicon encoder either.
 void video_set_early_strip_frac(int frac) { (void)frac; }
+// No Wave5 RDO Skip or strip shaping on the HiSilicon encoder either.
+void video_set_rdo_skip(int on) { (void)on; }
+void video_set_strip_shape(int profile) { (void)profile; }
 void video_strips_link(int up) { (void)up; }
 void video_strips_kestrel_ground(void) { }
 void video_strips(int *now, int *max) { *now = *max = 1; }
