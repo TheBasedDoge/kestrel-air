@@ -392,6 +392,23 @@
                                // predict=1 in its info. 0x5d
                                // is the next free command
                                // after Queue Reorder's 0x5c.
+#define KA_CMD_BYTE_CAP 0x5e // u8 profile: VIDEO > Byte Cap
+                               // (run 68, shadow stage).
+                               // 0 OFF (the default, today
+                               // exactly), 1 SHADOW: log-only
+                               // would-be scale grid from
+                               // eff-age at strip 0's ring-
+                               // put, joined to the picture's
+                               // bytes/queue realised. No
+                               // bitrate scale is applied;
+                               // actuation profiles do not
+                               // exist in this build, above
+                               // 1 clamps to SHADOW. Starts
+                               // OFF every start. An air unit
+                               // that takes it says
+                               // bytecap=1 in its info. 0x5e
+                               // is the next free command
+                               // after Predictive MCS's 0x5d.
 #define KA_CMD_BITRATE_SHARE 0x53 // u32 LE permille: VIDEO > Bitrate
                                // Share, the A/B test setting (run 44).
                                // 0 = CURRENT (the default: today's

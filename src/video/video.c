@@ -17,6 +17,7 @@
 #include "video/ring.h"
 #include "video/ringcap.h"
 #include "video/qreorder.h"
+#include "video/bytecap.h"
 #include "video/race.h"
 #include "video/stats.h"
 #include "video/tdd_phase.h"
@@ -153,6 +154,23 @@ void video_set_predict(int profile) {
     predict_profile = profile;
 }
 int video_predict(void) { return predict_profile; }
+
+// Byte Cap shadow (run 68): starts OFF every start, never saved
+// air-side; only the ground's saved setting turns it on, and
+// only where the info said bytecap=1. OFF is today exactly: no
+// snapshot calls, no extra log lines. SHADOW actuates nothing -
+// no scale enters radio_tgt_bitrate() or set_venc_bitrate - and
+// a profile above SHADOW clamps to SHADOW, so actuation cannot
+// be reached from a ground that offers it early.
+static volatile int byte_cap_profile;   // 0 OFF, 1 SHADOW
+void video_set_byte_cap(int profile) {
+    profile = bytecap_clamp(profile);
+    if (profile != byte_cap_profile)
+        printf("video: byte cap %s (shadow only, no scale applied)\n",
+               profile ? "SHADOW" : "off");
+    byte_cap_profile = profile;
+}
+int video_byte_cap(void) { return byte_cap_profile; }
 int video_race_rung(void) { return race_rung; }
 int video_race_trim(void) { return race_trim_permille; }
 int video_race_focus(void) { return race_rung >= 1; }
@@ -641,6 +659,34 @@ static void *read_thread(void *arg) {
                                 qreorder_chip_ok(chip, allow), snap.trunc);
             if (strip_idx == 0) { qr_opp_us = opp; qr_chip = chip; }
         }
+        // Byte Cap shadow (run 68): at strip 0's put, snapshot
+        // the queue state a cap would price (eff-age: ring head
+        // age + chip age-equivalent, the Ring Cap terms; chip
+        // fresh under 50 ms cap-on / 150 ms cap-off, else
+        // invalid - unknown, never treated as empty), then carry
+        // every strip's bytes to the picture's total. SHADOW
+        // only; OFF takes no snapshot and applies no scale -
+        // there is no scale input to apply it to in this build.
+        if (byte_cap_profile && strip_idx >= 0) {
+            if (strip_idx == 0) {
+                uint64_t head_t = 0;
+                const int64_t head_age =
+                    ring_head_t_got(&head_t) && t_got > head_t
+                        ? (int64_t)(t_got - head_t) : 0;
+                const uint64_t fresh_us = ring_cap_ms > 0 ? 50000 : 150000;
+                const int chip = chip_sample_us && t_got > chip_sample_us &&
+                                         t_got - chip_sample_us < fresh_us
+                                     ? chip_bytes : -1;
+                const int64_t eff_age = chip >= 0
+                    ? (int64_t)ringcap_eff_age_us(
+                          head_age,
+                          ringcap_chip_age_us(chip, radio_tgt_bitrate(),
+                                              fps > 0 ? fps : venc_fps))
+                    : -1;
+                tstat_bytecap_snap(seq, eff_age, chip, ring_count());
+            }
+            tstat_bytecap_put(seq, HDR + EXT + plen + 4, f.frame_end);
+        }
         ring_put(pkt, HDR + EXT + plen + 4, t_got, seq, strip_idx, f.type,
                  qr_opp_us, qr_chip);
         pkt = NULL;
@@ -750,6 +796,10 @@ static void *send_thread(void *arg) {
             drop_seq = -1;
             if (h[KA_H_TYPE] != 1 && ringcap_stale(cap, age)) {
                 drop_seq = pic;
+                // Byte Cap shadow: a bound picture Ring Cap
+                // stale-dropped anyway is redundant where it
+                // matters (counted once, at the head slice).
+                if (byte_cap_profile) tstat_bytecap_dropped(pic);
                 __atomic_add_fetch(&ringcap_stale_pics, 1, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&ringcap_stale_slices, 1, __ATOMIC_RELAXED);
                 if (now_us - last_stale_log_us >= 1000000) {
@@ -876,6 +926,15 @@ static void *send_thread(void *arg) {
         // shows that gap.
         if (strip == 0 && qr_chip != -2)
             tstat_qreorder_queue(qr_opp_us, t_start > t_got ? t_start - t_got : 0);
+        // Byte Cap shadow: strip 0's measured queue time, joined
+        // by seq to its put snapshot (SHADOW only).
+        if (byte_cap_profile && strip == 0)
+            tstat_bytecap_queue(pic_seq, t_start > t_got ? t_start - t_got : 0);
+        // Packet-length counters (run 68, always on): this
+        // packet's total bytes against the chip's 10,213-byte
+        // write cliff, and the write time by write count.
+        if (strip >= 0 && sent == (int)total)
+            tstat_pktsize(strip, (int)total, t_end > t_start ? t_end - t_start : 0);
         // TDD phase buckets (run 64, log-only): this strip's
         // ready phase (encoder-out t_got on the radio clock,
         // relative to window-open) against its queue+write.

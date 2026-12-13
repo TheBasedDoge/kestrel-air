@@ -30,6 +30,7 @@ int main(void) {
     test_strip_overlap();
     test_chroma_qp();
     test_qreorder();
+    test_bytecap();
     test_tdd_phase();
     test_queue_pct();
     test_led();

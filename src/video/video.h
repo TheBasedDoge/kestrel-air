@@ -56,6 +56,11 @@ void video_set_predict(int profile); // KA_CMD_PREDICT: predictive MCS shadow
 // unit only records the profile for its log context - no bitrate scale, no
 // MCS cap, nothing actuated in this build. Above 1 clamps to SHADOW.
 int  video_predict(void);
+void video_set_byte_cap(int profile); // KA_CMD_BYTE_CAP: queue-aware byte cap
+// shadow (0 OFF, the default, today exactly; 1 SHADOW log-only would-be scale
+// grid at strip 0's ring-put, no bitrate scale applied; above 1 clamps to
+// SHADOW - no actuation in this build); live
+int  video_byte_cap(void);    // the profile now, for the 5 s shadow line
 int  video_strip_shape_profile(void); // Strip Shape profile now (shadow-line context)
 int  video_strip_geom_profile(void);  // Strip Geom profile now (shadow-line context)
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms

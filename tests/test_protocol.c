@@ -29,8 +29,8 @@ void test_protocol(void) {
     CHECK(KA_PKT_OVERHEAD == 62);
 
     // Our ground commands: one each, none reused (0x50/0x51 are the
-    // air's KA_MSG_INFO/FRAME). Predictive MCS (0x5d) is the last;
-    // the next one takes 0x5e.
+    // air's KA_MSG_INFO/FRAME). Byte Cap (0x5e) is the last;
+    // the next one takes 0x5f.
     CHECK(KA_CMD_MAX_KBPS == 0x40 && KA_CMD_MAX_BW == 0x41 && KA_CMD_LOGS == 0x42 &&
           KA_CMD_MAX_EXP == 0x43 && KA_CMD_STRIPS == 0x44 && KA_CMD_ANTIFLICKER == 0x45 &&
           KA_CMD_EARLY_STRIP_FRAC == 0x46 && KA_CMD_GENLOCK == 0x47 &&
@@ -43,5 +43,6 @@ void test_protocol(void) {
           KA_CMD_LOOP_FILTER == 0x56 && KA_CMD_HTS_POKE == 0x57 &&
           KA_CMD_STRIP_GEOM == 0x58 && KA_CMD_SEARCH_PRUNE == 0x59 &&
           KA_CMD_STRIP_OVERLAP == 0x5a && KA_CMD_CHROMA_QP == 0x5b &&
-          KA_CMD_QUEUE_REORDER == 0x5c && KA_CMD_PREDICT == 0x5d);
+          KA_CMD_QUEUE_REORDER == 0x5c && KA_CMD_PREDICT == 0x5d &&
+          KA_CMD_BYTE_CAP == 0x5e);
 }

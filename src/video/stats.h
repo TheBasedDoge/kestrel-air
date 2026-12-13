@@ -41,6 +41,23 @@ void tstat_qreorder_snap(int strip, uint64_t opp_us, uint32_t queued_bytes,
                          uint32_t inflight_bytes, int chip_bytes, int chip_ok,
                          int trunc);
 void tstat_qreorder_queue(uint64_t opp_us, uint64_t queue_us);
+// Byte Cap shadow (run 68, SHADOW only - never called OFF): one
+// strip-0 snapshot at ring-put (eff-age us, -1 where no fresh
+// chip sample made it real; chip bytes, -1 likewise; ring
+// depth), every strip's packet bytes carried to the picture
+// total (last: the picture completed at put), and from the send
+// thread strip 0's measured queue time and Ring Cap's stale
+// drop, joined by picture seq in a small snapshot ring. The
+// would-be scale grid is video/bytecap.h; no scale is applied.
+void tstat_bytecap_snap(int pic_seq, int64_t eff_age_us, int chip_bytes,
+                        int depth);
+void tstat_bytecap_put(int pic_seq, uint32_t total_bytes, int last_strip);
+void tstat_bytecap_queue(int pic_seq, uint64_t queue_us);
+void tstat_bytecap_dropped(int pic_seq);
+// Packet-length counters (run 68, always on): one sent strip
+// packet's total bytes (overhead included) and its write time,
+// for the 10,213-byte write-cliff line (video/pktsize.h).
+void tstat_pktsize(int strip, int total_bytes, uint64_t write_us);
 
 // Ring Cap's counters since the last 5 s line (video.c owns them, the
 // timing print reads and resets them): pauses and their total length,

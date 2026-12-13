@@ -230,6 +230,13 @@ static void send_info(void) {
                             * SHADOW is log-only, FIFO
                             * untouched. */
                            "qreorder=1\n"
+                           /* Byte Cap shadow (run 68): only
+                            * the AR9311 backend sends
+                            * strips, so only it snapshots
+                            * strip 0's queue state. Starts
+                            * OFF; SHADOW is log-only, no
+                            * bitrate scale applied. */
+                           "bytecap=1\n"
 #endif
                            ,
                            KA_VERSION, os, radio, u.release, stock,

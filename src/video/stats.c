@@ -17,6 +17,9 @@
 #include "video/video.h"
 #include "video/ringcap.h"
 #include "video/tdd_phase.h"
+#include "video/bytecap.h"
+#include "video/pktsize.h"
+#include <pthread.h>
 
 // --bb-verbose: where each slice spends its time on the air, every 5 s.
 // capture (MPP PTS, CLOCK_MONOTONIC) -> out of the encoder -> the sender
@@ -48,7 +51,22 @@ static struct { int first[TSTAT], last[TSTAT], queue[TSTAT], write[TSTAT], nf, n
                 int qr_opp[TSTAT], qr_queued[TSTAT], qr_queue[TSTAT], qr_real[TSTAT];
                 int nqr, nqrq;
                 unsigned qr_pics, qr_ge[5], qr_inflight_only, qr_chip_over;
-                unsigned qr_ge1_chipok, qr_strip1_ge1, qr_trunc; } ts = { .seq_first = -1, .seq_last = -1 };
+                unsigned qr_ge1_chipok, qr_strip1_ge1, qr_trunc;
+                // Byte Cap shadow (run 68): strip-0 snapshots
+                // this window. eff-age / headline-bound picture
+                // bytes / bound queue / bound scale samples for
+                // percentiles; the grid bind counts beside them.
+                int bc_eff[TSTAT], bc_bytes[TSTAT], bc_queue[TSTAT], bc_scale[TSTAT];
+                int nbc_eff, nbc_bytes, nbc_queue, nbc_scale;
+                unsigned bc_pics, bc_invalid, bc_bind[BYTECAP_CELLS];
+                unsigned bc_stale_bound, bc_lost;
+                // Packet-length counters (run 68, always on):
+                // per-strip packet lengths, tail pieces, and
+                // write time split by write count.
+                int pkt_len[4][TSTAT]; int npkt[4];
+                unsigned pkt_over[4];
+                int pkt_tail[TSTAT]; int npkt_tail;
+                int pkt_w1[TSTAT], pkt_w2[TSTAT]; int npkt_w1, npkt_w2; } ts = { .seq_first = -1, .seq_last = -1 };
 
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
@@ -115,6 +133,126 @@ void tstat_qreorder_queue(uint64_t opp_us, uint64_t queue_us) {
     // Realised bound: saving can exceed neither the opportunity nor
     // the queue time actually waited.
     ts.qr_real[ts.nqrq++] = (int)(opp_us < queue_us ? opp_us : queue_us);
+}
+
+// Byte Cap shadow snapshots (run 68): a small ring keyed by
+// picture seq, written at strip 0's put (read thread), joined
+// at picture completion (read thread) and at strip 0's send /
+// stale drop (send thread) - hence the mutex, where the plain
+// counters above ride the existing racy-by-design pattern. A
+// snapshot evicted incomplete (its picture never completed or
+// never sent inside 64 pictures) is counted lost, never joined
+// to the wrong picture: seq must match exactly.
+#define BYTECAP_SNAP_RING 64
+static struct {
+    int seq;             // -1: empty
+    int64_t eff_age_us;  // -1: invalid chip sample
+    int chip_bytes;
+    int depth;
+    int scale[BYTECAP_CELLS];
+    uint32_t pic_bytes;  // strips' packet bytes so far
+    int complete;        // last strip put
+    int sent;            // strip 0 queue joined
+    int dropped;         // stale-drop joined
+} bc_snap[BYTECAP_SNAP_RING];
+static pthread_mutex_t bc_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int bc_snap_init;
+
+static int bc_slot(int pic_seq) {
+    return ((pic_seq % BYTECAP_SNAP_RING) + BYTECAP_SNAP_RING) % BYTECAP_SNAP_RING;
+}
+
+void tstat_bytecap_snap(int pic_seq, int64_t eff_age_us, int chip_bytes,
+                        int depth) {
+    pthread_mutex_lock(&bc_mtx);
+    if (!bc_snap_init) {
+        for (int i = 0; i < BYTECAP_SNAP_RING; i++) bc_snap[i].seq = -1;
+        bc_snap_init = 1;
+    }
+    const int i = bc_slot(pic_seq);
+    if (bc_snap[i].seq >= 0 && bc_snap[i].seq != pic_seq &&
+        !(bc_snap[i].complete && (bc_snap[i].sent || bc_snap[i].dropped)))
+        ts.bc_lost++;
+    bc_snap[i].seq = pic_seq;
+    bc_snap[i].eff_age_us = eff_age_us;
+    bc_snap[i].chip_bytes = chip_bytes;
+    bc_snap[i].depth = depth;
+    bc_snap[i].pic_bytes = 0;
+    bc_snap[i].complete = bc_snap[i].sent = bc_snap[i].dropped = 0;
+    ts.bc_pics++;
+    if (eff_age_us < 0) {
+        ts.bc_invalid++;   // unknown, never treated as empty
+        for (int c = 0; c < BYTECAP_CELLS; c++) bc_snap[i].scale[c] = 1000;
+    } else {
+        if (ts.nbc_eff < TSTAT) ts.bc_eff[ts.nbc_eff++] = (int)eff_age_us;
+        for (int c = 0; c < BYTECAP_CELLS; c++) {
+            bc_snap[i].scale[c] = bytecap_scale_us(eff_age_us, c);
+            if (bytecap_binds(bc_snap[i].scale[c])) ts.bc_bind[c]++;
+        }
+        if (bytecap_binds(bc_snap[i].scale[BYTECAP_HEADLINE]) &&
+            ts.nbc_scale < TSTAT)
+            ts.bc_scale[ts.nbc_scale++] = bc_snap[i].scale[BYTECAP_HEADLINE];
+    }
+    pthread_mutex_unlock(&bc_mtx);
+}
+
+void tstat_bytecap_put(int pic_seq, uint32_t total_bytes, int last_strip) {
+    pthread_mutex_lock(&bc_mtx);
+    const int i = bc_slot(pic_seq);
+    if (bc_snap_init && bc_snap[i].seq == pic_seq && !bc_snap[i].complete) {
+        bc_snap[i].pic_bytes += total_bytes;
+        if (last_strip) {
+            bc_snap[i].complete = 1;
+            if (bc_snap[i].eff_age_us >= 0 &&
+                bytecap_binds(bc_snap[i].scale[BYTECAP_HEADLINE]) &&
+                ts.nbc_bytes < TSTAT)
+                ts.bc_bytes[ts.nbc_bytes++] = (int)bc_snap[i].pic_bytes;
+        }
+    }
+    pthread_mutex_unlock(&bc_mtx);
+}
+
+void tstat_bytecap_queue(int pic_seq, uint64_t queue_us) {
+    pthread_mutex_lock(&bc_mtx);
+    const int i = bc_slot(pic_seq);
+    if (bc_snap_init && bc_snap[i].seq == pic_seq && !bc_snap[i].sent) {
+        bc_snap[i].sent = 1;
+        if (bc_snap[i].eff_age_us >= 0 &&
+            bytecap_binds(bc_snap[i].scale[BYTECAP_HEADLINE]) &&
+            ts.nbc_queue < TSTAT)
+            ts.bc_queue[ts.nbc_queue++] = (int)queue_us;
+    }
+    pthread_mutex_unlock(&bc_mtx);
+}
+
+void tstat_bytecap_dropped(int pic_seq) {
+    pthread_mutex_lock(&bc_mtx);
+    const int i = bc_slot(pic_seq);
+    if (bc_snap_init && bc_snap[i].seq == pic_seq && !bc_snap[i].dropped) {
+        bc_snap[i].dropped = 1;
+        if (bc_snap[i].eff_age_us >= 0 &&
+            bytecap_binds(bc_snap[i].scale[BYTECAP_HEADLINE]))
+            ts.bc_stale_bound++;
+    }
+    pthread_mutex_unlock(&bc_mtx);
+}
+
+// Packet-length counters (run 68, always on, send thread):
+// length percentiles per strip, the 10,213-byte cliff crossing
+// rate and tail size, write time by write count - the grant
+// penalty the gate prices. Sent packets only: a stale-dropped
+// packet pays no write and is not counted.
+void tstat_pktsize(int strip, int total_bytes, uint64_t write_us) {
+    if (strip < 0 || strip > 3 || total_bytes <= 0) return;
+    if (ts.npkt[strip] < TSTAT) ts.pkt_len[strip][ts.npkt[strip]++] = total_bytes;
+    if (pktsize_crosses(total_bytes)) {
+        ts.pkt_over[strip]++;
+        if (ts.npkt_tail < TSTAT)
+            ts.pkt_tail[ts.npkt_tail++] = pktsize_tail_bytes(total_bytes);
+        if (ts.npkt_w2 < TSTAT) ts.pkt_w2[ts.npkt_w2++] = (int)write_us;
+    } else if (ts.npkt_w1 < TSTAT) {
+        ts.pkt_w1[ts.npkt_w1++] = (int)write_us;
+    }
 }
 
 void tstat_tdd(int strip, double phase_us, double period_us, double vlen_us,
@@ -407,6 +545,109 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                 ts.qr_pics = ts.qr_inflight_only = ts.qr_chip_over = 0;
                 ts.qr_ge1_chipok = ts.qr_strip1_ge1 = ts.qr_trunc = 0;
                 memset(ts.qr_ge, 0, sizeof(ts.qr_ge));
+            }
+            // Byte Cap shadow (run 68): printed only where a
+            // snapshot was taken this window (SHADOW; OFF takes
+            // none and prints nothing - today exactly). Bound
+            // figures are the headline cell (knee 4 ms, floor
+            // 700); the grid line is would-bind counts in cell
+            // order knee {2,4,6} x floor {500,700}. Shape/geom/
+            // cap/race/tgt/mcs/qreorder/predict context is
+            // mandatory, as on the qreorder line. Gate
+            // (pre-registered): proceed only if would-bind >=3%
+            // of pictures at some grid point with bound strip-0
+            // queue p95 >=2 ms chip-ok, the bench RC step test
+            // lands >=50% in the next picture, and binds are not
+            // mostly stale-dropped/Race-trimmed; kill if eff-age
+            // p99 <4 ms at range or bound queue p95 <1 ms.
+            if (ts.bc_pics) {
+                double e50 = -1, e95 = -1, e99 = -1;
+                if (ts.nbc_eff) {
+                    qsort(ts.bc_eff, ts.nbc_eff, sizeof(int), cmp_int);
+                    e50 = tstat_pct_sorted(ts.bc_eff, ts.nbc_eff, 500) / 1000.0;
+                    e95 = tstat_pct_sorted(ts.bc_eff, ts.nbc_eff, 950) / 1000.0;
+                    e99 = tstat_pct_sorted(ts.bc_eff, ts.nbc_eff, 990) / 1000.0;
+                }
+                double b50 = -1, q95 = -1;
+                int s5 = -1;
+                if (ts.nbc_bytes) {
+                    qsort(ts.bc_bytes, ts.nbc_bytes, sizeof(int), cmp_int);
+                    b50 = tstat_pct_sorted(ts.bc_bytes, ts.nbc_bytes, 500) / 1024.0;
+                }
+                if (ts.nbc_queue) {
+                    qsort(ts.bc_queue, ts.nbc_queue, sizeof(int), cmp_int);
+                    q95 = tstat_pct_sorted(ts.bc_queue, ts.nbc_queue, 950) / 1000.0;
+                }
+                if (ts.nbc_scale) {
+                    qsort(ts.bc_scale, ts.nbc_scale, sizeof(int), cmp_int);
+                    s5 = tstat_pct_sorted(ts.bc_scale, ts.nbc_scale, 50);
+                }
+                printf("  bytecap shadow: pics %u eff-age p50 %.2f p95 %.2f p99 %.2f ms invalid-chip %u, "
+                       "would-bind knee2/4/6xfloor500/700 %u/%u/%u/%u/%u/%u, "
+                       "headline knee4/floor700 scale p5 %d bound-pic bytes p50 %.1f KB queue p95 %.2f ms (n=%d/%d), "
+                       "stale-dropped-bound %u lost %u, shape %d geom %d cap %d race R%d tgt %d kbps mcs %d qreorder %d predict %d\n",
+                       ts.bc_pics, e50, e95, e99, ts.bc_invalid,
+                       ts.bc_bind[0], ts.bc_bind[1], ts.bc_bind[2],
+                       ts.bc_bind[3], ts.bc_bind[4], ts.bc_bind[5],
+                       s5, b50, q95, ts.nbc_bytes, ts.nbc_queue,
+                       ts.bc_stale_bound, ts.bc_lost,
+                       video_strip_shape_profile(), video_strip_geom_profile(), cap,
+                       video_race_rung(), radio_tgt_bitrate(), radio_mcs(),
+                       video_queue_reorder(), video_predict());
+                ts.nbc_eff = ts.nbc_bytes = ts.nbc_queue = ts.nbc_scale = 0;
+                ts.bc_pics = ts.bc_invalid = ts.bc_stale_bound = ts.bc_lost = 0;
+                memset(ts.bc_bind, 0, sizeof(ts.bc_bind));
+            }
+            // Packet-length counters (run 68, always on): the
+            // 10,213-byte write cliff. Lengths are whole KA
+            // packets (62 B overhead included). Gate: kill the
+            // packet-cap branch if crossing <2% of strip packets
+            // or the 2-write write-time p95 exceeds 1-write by
+            // <0.3 ms; proceed to a byte-budget discussion only
+            // at >=5% crossing on a strip with >=0.5 ms penalty.
+            if (ts.npkt[0] || ts.npkt[1] || ts.npkt[2] || ts.npkt[3]) {
+                double p50[4], p95[4];
+                int mx = 0;
+                unsigned tot = 0, over = 0;
+                for (int k = 0; k < 4; k++) {
+                    p50[k] = p95[k] = -1;
+                    tot += (unsigned)ts.npkt[k];
+                    over += ts.pkt_over[k];
+                    if (!ts.npkt[k]) continue;
+                    qsort(ts.pkt_len[k], ts.npkt[k], sizeof(int), cmp_int);
+                    p50[k] = tstat_pct_sorted(ts.pkt_len[k], ts.npkt[k], 500) / 1024.0;
+                    p95[k] = tstat_pct_sorted(ts.pkt_len[k], ts.npkt[k], 950) / 1024.0;
+                    if (ts.pkt_len[k][ts.npkt[k] - 1] > mx)
+                        mx = ts.pkt_len[k][ts.npkt[k] - 1];
+                }
+                int tail50 = -1, tail95 = -1;
+                if (ts.npkt_tail) {
+                    qsort(ts.pkt_tail, ts.npkt_tail, sizeof(int), cmp_int);
+                    tail50 = tstat_pct_sorted(ts.pkt_tail, ts.npkt_tail, 500);
+                    tail95 = tstat_pct_sorted(ts.pkt_tail, ts.npkt_tail, 950);
+                }
+                double w1_50 = -1, w1_95 = -1, w2_50 = -1, w2_95 = -1;
+                if (ts.npkt_w1) {
+                    qsort(ts.pkt_w1, ts.npkt_w1, sizeof(int), cmp_int);
+                    w1_50 = tstat_pct_sorted(ts.pkt_w1, ts.npkt_w1, 500) / 1000.0;
+                    w1_95 = tstat_pct_sorted(ts.pkt_w1, ts.npkt_w1, 950) / 1000.0;
+                }
+                if (ts.npkt_w2) {
+                    qsort(ts.pkt_w2, ts.npkt_w2, sizeof(int), cmp_int);
+                    w2_50 = tstat_pct_sorted(ts.pkt_w2, ts.npkt_w2, 500) / 1000.0;
+                    w2_95 = tstat_pct_sorted(ts.pkt_w2, ts.npkt_w2, 950) / 1000.0;
+                }
+                printf("  pkt size: strip len KB p50 %.1f/%.1f/%.1f/%.1f p95 %.1f/%.1f/%.1f/%.1f max %.1f, "
+                       "over-write-max %u/%u/%u/%u of %u, tail B p50 %d p95 %d, "
+                       "write ms 1-write p50 %.2f p95 %.2f (n=%d) 2-write p50 %.2f p95 %.2f (n=%d)\n",
+                       p50[0], p50[1], p50[2], p50[3],
+                       p95[0], p95[1], p95[2], p95[3], mx / 1024.0,
+                       ts.pkt_over[0], ts.pkt_over[1], ts.pkt_over[2], ts.pkt_over[3],
+                       tot, tail50, tail95, w1_50, w1_95, ts.npkt_w1,
+                       w2_50, w2_95, ts.npkt_w2);
+                ts.npkt[0] = ts.npkt[1] = ts.npkt[2] = ts.npkt[3] = 0;
+                ts.pkt_over[0] = ts.pkt_over[1] = ts.pkt_over[2] = ts.pkt_over[3] = 0;
+                ts.npkt_tail = ts.npkt_w1 = ts.npkt_w2 = 0;
             }
             ts.nha = ts.nchip = ts.ndepth = 0;
             ts.neff = ts.nchip_age = 0;
