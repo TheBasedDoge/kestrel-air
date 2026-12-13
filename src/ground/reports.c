@@ -203,6 +203,13 @@ static void send_info(void) {
                             * (today exactly); only the ground's
                             * saved setting turns it off. */
                            "loopfilter=1\n"
+                           /* Strip Geom + Search Prune (run
+                            * 63): only the AR9311 Wave5
+                            * encoder has them. Both start
+                            * CURRENT (today exactly); only
+                            * the ground's saved settings move
+                            * them. */
+                           "stripgeom=1\nsearchprune=1\n"
 #endif
                            ,
                            KA_VERSION, os, radio, u.release, stock,

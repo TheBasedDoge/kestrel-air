@@ -248,7 +248,8 @@ void dispatch(const uint8_t *p, int len) {
     if ((id >= KA_CMD_MAX_KBPS && id <= KA_CMD_DEBUG540) ||
         id == KA_CMD_CODEC_CLOCK || id == KA_CMD_BITRATE_SHARE ||
         id == KA_CMD_RDO_SKIP || id == KA_CMD_STRIP_SHAPE ||
-        id == KA_CMD_LOOP_FILTER || id == KA_CMD_HTS_POKE)
+        id == KA_CMD_LOOP_FILTER || id == KA_CMD_HTS_POKE ||
+        id == KA_CMD_STRIP_GEOM || id == KA_CMD_SEARCH_PRUNE)
         video_strips_kestrel_ground();
     switch (id) {
     case 0x01: if (len < 5) { puts("ground: argument missing"); break; }
@@ -376,6 +377,14 @@ void dispatch(const uint8_t *p, int len) {
     // TEMPORARY HTS poke (u16 LE HTS, whitelist air-side): session-
     // only bench poke, 2240 normal. Never saved here either.
     case KA_CMD_HTS_POKE: if (len >= 3) camera_hts_poke_set(p[1] | (p[2] << 8)); break;
+    // Strip Geom (u8 profile 0 CURRENT / 1 FRONT1 / 2 FRONT2):
+    // create-time geometry at 1080p 4 strips, a change recreates.
+    // Starts CURRENT.
+    case KA_CMD_STRIP_GEOM: if (len >= 2) video_set_strip_geom(p[1]); break;
+    // Search Prune (u8 profile 0 CURRENT / 1 MERGE1 / 2 TMVP0 /
+    // 3 BOTH): sequence-init controls, a change recreates. Starts
+    // CURRENT (vendor, controls untouched).
+    case KA_CMD_SEARCH_PRUNE: if (len >= 2) video_set_search_prune(p[1]); break;
     // Binned 544 (u8 on/off): bench variant at the next 540p selection.
     case KA_CMD_BINNED544: if (len >= 2) camera_binned544_set(p[1] ? 1 : 0); break;
     // TEMPORARY debug540 (u8 variant, u8 pokes).

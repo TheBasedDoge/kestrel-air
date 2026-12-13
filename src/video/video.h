@@ -35,6 +35,12 @@ void video_set_strip_shape(int profile); // KA_CMD_STRIP_SHAPE: per-strip bitrat
 void video_set_loop_filter(int on);     // KA_CMD_LOOP_FILTER: HEVC deblocking loop filter
 // (1: on, today exactly, the default; 0: off, PPS disable_deblk); sequence-init
 // only, a change recreates the channel. SAO is already off either way.
+void video_set_strip_geom(int profile); // KA_CMD_STRIP_GEOM: strip CTU-row split
+// (0 CURRENT 5/4/4/4, the default; 1 FRONT1 4/4/4/5, 2 FRONT2 3/4/5/5; 1080p
+// 4 strips only); create-time, a change recreates the channel
+void video_set_search_prune(int profile); // KA_CMD_SEARCH_PRUNE: encoder search
+// pruning stage 1 (0 CURRENT vendor, the default; 1 MERGE1, 2 TMVP0, 3 BOTH);
+// sequence-init only, a change recreates the channel
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

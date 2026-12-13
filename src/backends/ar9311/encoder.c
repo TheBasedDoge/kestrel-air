@@ -7,6 +7,8 @@
 #include "video/slices.h"
 #include "video/early_floor.h"
 #include "video/strip_shape.h"
+#include "video/strip_geom.h"
+#include "video/search_prune.h"
 #include "camera/image.h"
 #include "backends/ar9311/camera.h"
 #include "app/state.h"
@@ -153,6 +155,7 @@ static void enc_timing_reset(void)
 static int early_frac_eff_running, early_floor_running;   // the marks' fraction + its floor (below)
 static int rdo_running, shape_running;   // run 61: what this channel runs (below)
 static int lf_off_running;               // run 62: loop filter off in this channel (below)
+static int geom_running, prune_running;  // run 63: strip geometry / search prune (below)
 static const char *early_variant_running = "1080p";       // 540 variant class, for the log
 static void enc_timing_submit(int k, uint64_t stamp_us, uint64_t submit_us)
 {
@@ -203,13 +206,16 @@ static void enc_timing_out(unsigned k, uint64_t stamp_us, uint64_t out_us, int p
     // count cannot calibrate anything (round9 section 5). Run 61
     // adds rdo/shape and the coded bytes: a window without its RDO
     // state calibrates nothing either. Run 62 adds lf (1 = loop
-    // filter on/today, 0 = off) for the same reason.
+    // filter on/today, 0 = off) for the same reason. Run 63 adds
+    // geom/prune likewise - a FRONT window's span grows by design
+    // and a prune window's saving is the whole question.
     printf("video: strip encode submit->out ms mean %s min %s max %s (%u pictures, "
-           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d lf %d) "
+           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d lf %d geom %d prune %d) "
            "coded KB/strip mean %s max %s, picture mean %.1f max %.1f\n",
            mean_s, min_s, max_s, enc_pictures, width, height,
            early_variant_running, nstrips, early_frac_eff_running,
            early_floor_running, rdo_running, shape_running, !lf_off_running,
+           geom_running, prune_running,
            kb_s, kbmax_s,
            enc_pictures ? bytes_all / 1024.0 / (double)enc_pictures : 0.0,
            enc_pic_bytes_max / 1024.0);
@@ -611,6 +617,33 @@ static int lf_off_wanted(void) {
     return (lf_off_set >= 0 ? lf_off_set
                             : env_int("KA_LOOP_FILTER_OFF", 0)) != 0;
 }
+// Strip Geom (VIDEO > Strip Geom, KA_CMD_STRIP_GEOM, run 63): the
+// CTU-row split at 1080p 4 strips (video/strip_geom.h). CURRENT
+// (the default) is today's 5/4/4/4 computation bit-for-bit;
+// FRONT1 4/4/4/5 / FRONT2 3/4/5/5 front-load the strips the beam
+// reaches first. Create-time geometry, so a change recreates the
+// channel. -1 while no command has come (env bench override
+// KA_STRIP_GEOM); geom_running is what the channel runs. The
+// profile is kept across modes: at 720p/540p/2-3 strips the
+// geometry stays CURRENT whatever it says, and it applies again
+// on return to 1080p 4 strips.
+static int geom_set = -1;
+static int geom_profile(void) {
+    return strip_geom_clamp(geom_set >= 0 ? geom_set
+                                          : env_int("KA_STRIP_GEOM", 0));
+}
+// Search Prune stage 1 (VIDEO > Search Prune, KA_CMD_SEARCH_PRUNE,
+// run 63): merge candidates 2->1 and/or TMVP off, the standard
+// V4L2 HEVC controls (video/search_prune.h). CURRENT (the default)
+// sets neither - vendor byte-for-byte. Read at sequence init, so a
+// change recreates. -1 while no command has come (env bench
+// override KA_SEARCH_PRUNE); prune_running is what the channel
+// runs, after the strip-0-refusal fallback in encoder_create.
+static int prune_set = -1, prune_kernel = 1;
+static int prune_profile(void) {
+    return search_prune_clamp(prune_set >= 0 ? prune_set
+                                             : env_int("KA_SEARCH_PRUNE", 0));
+}
 static int shape_set = -1;
 static int shape_profile(void) {
     return strip_shape_clamp(shape_set >= 0 ? shape_set
@@ -717,6 +750,42 @@ static int encoder_create(int k, const char *path, const struct v4l2_format *cf,
 		if (k) return create_fail("loop filter off on a strip");
 		perror("loop filter off refused, loop filter on (today)");
 		lf_kernel = lf_off_running = 0;
+	}
+	// Search Prune, only the cells the profile asks for: CURRENT
+	// sets nothing, so the default path is identical to before
+	// the toggle existed. TRAP: the merge control is named
+	// MAX_NUM_MERGE_MV_MINUS1, but the driver assigns the value
+	// straight to max_num_merge and registers range 1..2 default
+	// 2 - setting 1 means max_num_merge=1, which is the intent;
+	// do not "fix" it to 0 (refused, and 0 is outside the field
+	// the firmware accepts). The input copy in
+	// wave5_set_enc_openparam overwrites the vendor hardcode
+	// (tmvp 1, merge 2) with these, so they reach the firmware.
+	// Strip 0 refusing either falls back to vendor for every
+	// strip (the accepted half, if any, is put back to its
+	// vendor value first); a later strip refusing after strip 0
+	// accepted is a create_fail.
+	if (prune_running) {
+		int bad = 0;
+		if (search_prune_merge1(prune_running) &&
+		    set_control(s->fd,
+				V4L2_CID_MPEG_VIDEO_HEVC_MAX_NUM_MERGE_MV_MINUS1, 1))
+			bad = 1;
+		if (!bad && search_prune_tmvp0(prune_running) &&
+		    set_control(s->fd,
+				V4L2_CID_MPEG_VIDEO_HEVC_TMV_PREDICTION, 0))
+			bad = 1;
+		if (bad) {
+			if (k) return create_fail("search prune on a strip");
+			perror("search prune refused, vendor search (today)");
+			// Best effort: whichever half strip 0 accepted
+			// goes back to vendor, so no strip differs.
+			(void)set_control(s->fd,
+				V4L2_CID_MPEG_VIDEO_HEVC_MAX_NUM_MERGE_MV_MINUS1, 2);
+			(void)set_control(s->fd,
+				V4L2_CID_MPEG_VIDEO_HEVC_TMV_PREDICTION, 1);
+			prune_kernel = prune_running = 0;
+		}
 	}
 	if (!k) ir_on = ir_wanted() && ir_kernel;
 	// The band sweeps the encoder's own CTU rows (a strip's in fewer
@@ -861,7 +930,15 @@ int venc_create(int kbps) {
 		strip_ov = nstrips > 1 && ov > 0 && ov <= 32 && ov % 8 == 0 ? (unsigned)ov : 0;
 		unsigned y = 0;
 		for (int k = 0; k < nstrips; k++) {
-			const unsigned r = rows / (unsigned)nstrips + ((unsigned)k < rows % (unsigned)nstrips);
+			// Strip Geom (run 63): FRONT1/FRONT2 replace the
+			// shared-out count at 1080p 4 strips only; 0 from
+			// the helper is today's computation, bit-for-bit.
+			// strip[k].y/h, the overlap, the early marks and
+			// the strip_kbps shares all follow from here.
+			const int gr = strip_geom_rows(geom_profile(), height,
+						       nstrips, k);
+			const unsigned r = gr ? (unsigned)gr
+				: rows / (unsigned)nstrips + ((unsigned)k < rows % (unsigned)nstrips);
 			const unsigned end = k == nstrips - 1 ? (unsigned)height : y + r * 64;
 			strip[k].y = k ? y - strip_ov : 0;
 			strip[k].h = (k == nstrips - 1 ? end : end + strip_ov) - strip[k].y;
@@ -949,16 +1026,18 @@ int venc_create(int kbps) {
 		rdo_running = rdo_wanted() && rdo_kernel;
 		shape_running = shape_profile();
 		lf_off_running = lf_off_wanted() && lf_kernel;
+		geom_running = geom_profile();
+		prune_running = prune_kernel ? prune_profile() : 0;
 		// The settings record (run 38): one line per channel naming
 		// what a bench log's timing windows ran under.
 		printf("video: settings record: %dx%d@%d %s strips %d early requested %d "
 		       "effective %d floor %d per mille whole-row %d, %d kbps "
-		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d lf %d\n",
+		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d lf %d geom %d prune %d\n",
 		       width, height, src_fps, early_variant_running, nstrips,
 		       frac_req, frac, floor, nstrips == 1 ? early_row : 0, kbps,
 		       image_max_exposure_us, image_antiflicker_hz(),
 		       cfg_get("cam_3dnr_strength", 1), rdo_running, shape_running,
-		       !lf_off_running);
+		       !lf_off_running, geom_running, prune_running);
 	}
 	if (request_buffers(capture_fd, CAPTURE, MMAP)) return -1;
 	for (unsigned int i = 0; i < BUFFERS; i++) {
@@ -994,15 +1073,15 @@ int venc_create(int kbps) {
     enc_timing_reset();   // ditto: no submits or aggregates carried over
     enabled=1; warmup=8; progress=mono_us();
     if (nstrips == 1)
-        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d lf %d, capture stamps %u us late\n",
-               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,!lf_off_running,capture_lag_us);
+        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d lf %d prune %d, capture stamps %u us late\n",
+               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,!lf_off_running,prune_running,capture_lag_us);
     else {
         char rows[64], shares[64]; int at=0, sh=0;
         for (int k=0;k<nstrips;k++) at+=snprintf(rows+at,sizeof(rows)-(size_t)at,"%s%u",k?"/":"",strip[k].h);
         for (int k=0;k<nstrips;k++) sh+=snprintf(shares+sh,sizeof(shares)-(size_t)sh,"%s%d",k?"/":"",strip_kbps(kbps,k));
-        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d lf %d strip kbps %s, capture stamps %u us late\n",
+        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d lf %d geom %d prune %d strip kbps %s, capture stamps %u us late\n",
                width,height,src_fps,kbps,nstrips,rows,strip_ov,
-               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,!lf_off_running,shares,capture_lag_us);
+               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,!lf_off_running,geom_running,prune_running,shares,capture_lag_us);
     }
     return 0;
 }
@@ -1458,6 +1537,54 @@ void video_set_loop_filter(int on) {
         if (venc_running && on != runs) {
             printf("video: loop filter %s (was %s) - channel recreated\n",
                    on ? "on" : "off", runs ? "on" : "off");
+            __sync_synchronize();
+            venc_recreate = 1;
+        }
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
+/* Strip Geom, live from the ground (VIDEO > Strip Geom,
+ * KA_CMD_STRIP_GEOM). Geometry is create-time, so a change to a
+ * running channel recreates it between pictures, as RDO Skip
+ * does; a change before the channel runs is just kept for the
+ * create. Recreated whatever the current mode: the profile is
+ * kept across modes and applies at 1080p 4 strips, so the log
+ * line must not promise a geometry this mode will not run.
+ * Runs on ground.c's rx_thread; publish under venc_mtx. */
+void video_set_strip_geom(int profile) {
+    profile = strip_geom_clamp(profile);
+    pthread_mutex_lock(&venc_mtx);
+    {
+        const int runs = venc_running ? geom_running : -1;
+        geom_set = profile;
+        if (venc_running && profile != runs) {
+            printf("video: strip geom %d (%s, was %d) - channel recreated\n",
+                   profile,
+                   profile == 1 ? "FRONT1" : profile == 2 ? "FRONT2" : "CURRENT",
+                   runs);
+            __sync_synchronize();
+            venc_recreate = 1;
+        }
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
+/* Search Prune, live from the ground (VIDEO > Search Prune,
+ * KA_CMD_SEARCH_PRUNE). Sequence-init only, so a change to a
+ * running channel recreates it between pictures, as RDO Skip
+ * does; a change before the channel runs is just kept for the
+ * create. Runs on ground.c's rx_thread; publish under venc_mtx. */
+void video_set_search_prune(int profile) {
+    profile = search_prune_clamp(profile);
+    pthread_mutex_lock(&venc_mtx);
+    {
+        const int runs = venc_running ? prune_running : -1;
+        prune_set = profile;
+        if (venc_running && profile != runs) {
+            printf("video: search prune %d (%s, was %d) - channel recreated\n",
+                   profile,
+                   profile == 1 ? "MERGE1" : profile == 2 ? "TMVP0" :
+                   profile == 3 ? "BOTH" : "CURRENT",
+                   runs);
             __sync_synchronize();
             venc_recreate = 1;
         }

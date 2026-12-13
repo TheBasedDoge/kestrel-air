@@ -289,6 +289,48 @@
                                // its info (sc231ai only). 0x57 is
                                // the next free command after Loop
                                // Filter's 0x56.
+#define KA_CMD_STRIP_GEOM 0x58 // u8 profile: VIDEO > Strip Geom
+                               // (run 63). 0 CURRENT (the default:
+                               // today's 5/4/4/4 CTU-row split at
+                               // 1080p 4 strips, coded heights
+                               // 336/288/288/264), 1 FRONT1
+                               // (4/4/4/5, coded 272/288/288/328),
+                               // 2 FRONT2 (3/4/5/5, coded
+                               // 208/288/352/328). Front-loading
+                               // moves the top/centre strips'
+                               // encode-out earlier; the last
+                               // strip's is unchanged in the
+                               // serial model (its coded height
+                               // grows - the bench reads margin
+                               // and severe tears, not span).
+                               // 1080p 4 strips only; every other
+                               // mode stays CURRENT whatever the
+                               // setting says. Geometry is
+                               // create-time, so a change
+                               // recreates the channel. No ground
+                               // joiner/decoder change: visible/
+                               // coded heights ride each strip's
+                               // SPS as today. Starts CURRENT
+                               // every start. An air unit that
+                               // takes it says stripgeom=1 in its
+                               // info. 0x58 is the next free
+                               // command after HTS Poke's 0x57.
+#define KA_CMD_SEARCH_PRUNE 0x59 // u8 profile: VIDEO > Search
+                               // Prune (run 63, stage 1). 0
+                               // CURRENT (the default: vendor
+                               // search, both controls untouched,
+                               // byte-identical), 1 MERGE1
+                               // (max_num_merge 2->1), 2 TMVP0
+                               // (temporal MV prediction off), 3
+                               // BOTH. Standard V4L2 HEVC
+                               // controls, read at sequence init,
+                               // so a change recreates the
+                               // channel. Starts CURRENT every
+                               // start. An air unit that takes
+                               // it says searchprune=1 in its
+                               // info. 0x59 is the next free
+                               // command after Strip Geom's
+                               // 0x58.
 #define KA_CMD_BITRATE_SHARE 0x53 // u32 LE permille: VIDEO > Bitrate
                                // Share, the A/B test setting (run 44).
                                // 0 = CURRENT (the default: today's
