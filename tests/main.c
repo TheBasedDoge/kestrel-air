@@ -27,6 +27,7 @@ int main(void) {
     test_hts_poke();
     test_strip_geom();
     test_search_prune();
+    test_tdd_phase();
     test_queue_pct();
     test_led();
     test_imu();

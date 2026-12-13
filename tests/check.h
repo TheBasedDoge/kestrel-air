@@ -29,6 +29,7 @@ void test_strip_shape(void);
 void test_hts_poke(void);
 void test_strip_geom(void);
 void test_search_prune(void);
+void test_tdd_phase(void);
 void test_queue_pct(void);
 void test_led(void);
 void test_imu(void);

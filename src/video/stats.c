@@ -16,6 +16,7 @@
 #include "radio/radio.h"
 #include "video/video.h"
 #include "video/ringcap.h"
+#include "video/tdd_phase.h"
 
 // --bb-verbose: where each slice spends its time on the air, every 5 s.
 // capture (MPP PTS, CLOCK_MONOTONIC) -> out of the encoder -> the sender
@@ -28,7 +29,19 @@ static struct { int first[TSTAT], last[TSTAT], queue[TSTAT], write[TSTAT], nf, n
                 int head_age[TSTAT], chip[TSTAT], depth[TSTAT]; int nha, nchip, ndepth;
                 int eff_age[TSTAT], chip_age[TSTAT]; int neff, nchip_age;
                 unsigned would8, would4;   // shadow cap trips (run 44)
-                unsigned depth_hist[7]; } ts;   // 0, 1, 2, 3, 4-7, 8-15, 16+
+                unsigned depth_hist[7];    // 0, 1, 2, 3, 4-7, 8-15, 16+
+                int seq_first, seq_last;   // picture seq range (E2E join key, -1: none)
+                // TDD phase buckets (run 64): per strip x 8
+                // buckets count / sum(queue+write) / sum(write),
+                // in-window vs gap aggregates, strip 0/3
+                // 16-bucket phase histograms.
+                unsigned tdd_n[4][TDD_BUCKETS];
+                uint64_t tdd_qw[4][TDD_BUCKETS], tdd_w[4][TDD_BUCKETS];
+                unsigned tdd_win_n[4], tdd_gap_n[4];
+                uint64_t tdd_win_qw[4], tdd_gap_qw[4];
+                unsigned tdd_hist[2][TDD_HIST16];
+                double tdd_period_us, tdd_vlen_us;
+                unsigned tdd_no_clock; } ts = { .seq_first = -1, .seq_last = -1 };
 
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
@@ -68,7 +81,48 @@ void tstat_ring_sample(int depth, uint64_t head_age_us, int chip_bytes,
         ts.chip_age[ts.nchip_age++] = (int)chip_age_us;
 }
 
-void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int last_slice, int strip) {
+void tstat_tdd(int strip, double phase_us, double period_us, double vlen_us,
+               uint64_t queue_us, uint64_t write_us) {
+    if (strip < 0 || strip > 3) return;
+    if (phase_us < 0 || period_us <= 0 || vlen_us <= 0) { ts.tdd_no_clock++; return; }
+    // One frame shape per window: a period/vlen change
+    // (width step, re-formed link) restarts the buckets
+    // rather than mixing phases across grids.
+    if ((ts.tdd_period_us && ts.tdd_period_us != period_us) ||
+        (ts.tdd_vlen_us && ts.tdd_vlen_us != vlen_us)) {
+        memset(ts.tdd_n, 0, sizeof(ts.tdd_n));
+        memset(ts.tdd_qw, 0, sizeof(ts.tdd_qw));
+        memset(ts.tdd_w, 0, sizeof(ts.tdd_w));
+        memset(ts.tdd_win_n, 0, sizeof(ts.tdd_win_n));
+        memset(ts.tdd_gap_n, 0, sizeof(ts.tdd_gap_n));
+        memset(ts.tdd_win_qw, 0, sizeof(ts.tdd_win_qw));
+        memset(ts.tdd_gap_qw, 0, sizeof(ts.tdd_gap_qw));
+        memset(ts.tdd_hist, 0, sizeof(ts.tdd_hist));
+    }
+    ts.tdd_period_us = period_us;
+    ts.tdd_vlen_us = vlen_us;
+    const int b = tdd_bucket(phase_us, period_us);
+    if (b < 0) { ts.tdd_no_clock++; return; }
+    ts.tdd_n[strip][b]++;
+    ts.tdd_qw[strip][b] += queue_us + write_us;
+    ts.tdd_w[strip][b] += write_us;
+    if (tdd_in_window(phase_us, vlen_us)) {
+        ts.tdd_win_n[strip]++; ts.tdd_win_qw[strip] += queue_us + write_us;
+    } else {
+        ts.tdd_gap_n[strip]++; ts.tdd_gap_qw[strip] += queue_us + write_us;
+    }
+    if (strip == 0 || strip == 3) {
+        const int h = tdd_hist16(phase_us, period_us);
+        if (h >= 0) ts.tdd_hist[strip == 3][h]++;
+    }
+}
+
+void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int last_slice, int strip,
+               int pic_seq) {
+    if (pic_seq >= 0) {
+        if (ts.seq_first < 0) ts.seq_first = pic_seq;
+        ts.seq_last = pic_seq;
+    }
     int a = (int)(got - pts);
     if (last_slice) { if (ts.nl < TSTAT) ts.last[ts.nl++] = a; }
     else if (ts.nf < TSTAT) ts.first[ts.nf++] = a;
@@ -89,10 +143,12 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
         // iso reads 0 where the backend does not report it (the P1) -
         // say so instead of printing a fake ISO 0.
         if (isp.iso > 0)
-            printf("video: timing (5 s): exposure now %u us (cap %u us, antiflicker %d Hz), iso %.0f\n",
+            printf("video: timing (5 s) pic seq %d..%d: exposure now %u us (cap %u us, antiflicker %d Hz), iso %.0f\n",
+                   ts.seq_first, ts.seq_last,
                    isp.exp_time_us, image_max_exposure_us, image_antiflicker_hz(), isp.iso * 100);
         else
-            printf("video: timing (5 s): exposure now %u us (cap %u us, antiflicker %d Hz), iso n/a\n",
+            printf("video: timing (5 s) pic seq %d..%d: exposure now %u us (cap %u us, antiflicker %d Hz), iso n/a\n",
+                   ts.seq_first, ts.seq_last,
                    isp.exp_time_us, image_max_exposure_us, image_antiflicker_hz());
         tstat_line("capture -> first slice out", ts.first, ts.nf);
         tstat_line("capture -> last slice out", ts.last, ts.nl);
@@ -117,6 +173,79 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                 snprintf(name, sizeof(name), "strip %d write", k);
                 tstat_line(name, ts.strip_write[k], ts.nsq[k]);
             }
+        }
+        // TDD phase buckets (run 64): queue+write by ready
+        // phase, per strip, with the retune kill readout.
+        // Bucket b covers phase [b*T/8, (b+1)*T/8) from
+        // window-open; in-window is phase < vlen. Means, not
+        // percentiles - the model predicts a mean excess.
+        {
+            unsigned tot = 0;
+            for (int k = 0; k < 4; k++) tot += ts.tdd_win_n[k] + ts.tdd_gap_n[k];
+            if (tot || ts.tdd_no_clock) {
+                printf("  tdd phase: period %.2f ms vlen %.2f ms n=%u no-clock %u"
+                       " (bucket: n mean-qw/mean-write ms)\n",
+                       ts.tdd_period_us / 1000.0, ts.tdd_vlen_us / 1000.0,
+                       tot, ts.tdd_no_clock);
+                for (int k = 0; k < 4; k++) {
+                    if (!ts.tdd_win_n[k] && !ts.tdd_gap_n[k]) continue;
+                    printf("  tdd strip %d:", k);
+                    for (int b = 0; b < TDD_BUCKETS; b++)
+                        printf(" [%d] %u %.2f/%.2f", b, ts.tdd_n[k][b],
+                               ts.tdd_n[k][b] ? (double)ts.tdd_qw[k][b] / ts.tdd_n[k][b] / 1000.0 : -1.0,
+                               ts.tdd_n[k][b] ? (double)ts.tdd_w[k][b] / ts.tdd_n[k][b] / 1000.0 : -1.0);
+                    printf(" | win n=%u mean-qw %.2f gap n=%u mean-qw %.2f ms\n",
+                           ts.tdd_win_n[k],
+                           ts.tdd_win_n[k] ? (double)ts.tdd_win_qw[k] / ts.tdd_win_n[k] / 1000.0 : -1.0,
+                           ts.tdd_gap_n[k],
+                           ts.tdd_gap_n[k] ? (double)ts.tdd_gap_qw[k] / ts.tdd_gap_n[k] / 1000.0 : -1.0);
+                }
+                for (int h = 0; h < 2; h++) {
+                    unsigned hn = 0;
+                    for (int b = 0; b < TDD_HIST16; b++) hn += ts.tdd_hist[h][b];
+                    if (!hn) continue;
+                    printf("  tdd strip %d phase hist16:", h ? 3 : 0);
+                    for (int b = 0; b < TDD_HIST16; b++) printf(" %u", ts.tdd_hist[h][b]);
+                    printf("\n");
+                }
+                // Kill readout (section 6): strip 0 gap-win,
+                // clustering, chip-age p50 vs one window.
+                double gap_win = -1;
+                if (ts.tdd_gap_n[0] && ts.tdd_win_n[0])
+                    gap_win = (double)ts.tdd_gap_qw[0] / ts.tdd_gap_n[0] -
+                              (double)ts.tdd_win_qw[0] / ts.tdd_win_n[0];
+                unsigned s0n = ts.tdd_win_n[0] + ts.tdd_gap_n[0], s0max = 0;
+                for (int b = 0; b < TDD_BUCKETS; b++)
+                    if (ts.tdd_n[0][b] > s0max) s0max = ts.tdd_n[0][b];
+                const double share = s0n ? (double)s0max / s0n : -1;
+                double cage50 = -1;
+                if (ts.nchip_age) {
+                    qsort(ts.chip_age, ts.nchip_age, sizeof(int), cmp_int);
+                    cage50 = tstat_pct_sorted(ts.chip_age, ts.nchip_age, 500);
+                }
+                const int kill = tdd_kill_mask(gap_win, (int)ts.tdd_gap_n[0],
+                                               (int)ts.tdd_win_n[0], share, (int)s0n,
+                                               cage50, ts.tdd_vlen_us);
+                printf("  tdd kill readout: strip0 gap-win %s%.2f ms (kill <0.30) "
+                       "max-bucket share %.2f n=%u (kill >0.25 clustered) "
+                       "chip-age p50 %.2f ms vs window %.2f (kill >window) -> %s%s%s%s\n",
+                       gap_win < 0 && !(ts.tdd_gap_n[0] && ts.tdd_win_n[0]) ? "n/a " : "",
+                       gap_win / 1000.0, share, s0n, cage50 / 1000.0,
+                       ts.tdd_vlen_us / 1000.0,
+                       kill ? "KILL" : "no kill this window",
+                       kill & TDD_KILL_GAP ? " gap" : "",
+                       kill & TDD_KILL_CLUSTER ? " cluster" : "",
+                       kill & TDD_KILL_CHIP ? " chip" : "");
+            }
+            memset(ts.tdd_n, 0, sizeof(ts.tdd_n));
+            memset(ts.tdd_qw, 0, sizeof(ts.tdd_qw));
+            memset(ts.tdd_w, 0, sizeof(ts.tdd_w));
+            memset(ts.tdd_win_n, 0, sizeof(ts.tdd_win_n));
+            memset(ts.tdd_gap_n, 0, sizeof(ts.tdd_gap_n));
+            memset(ts.tdd_win_qw, 0, sizeof(ts.tdd_win_qw));
+            memset(ts.tdd_gap_qw, 0, sizeof(ts.tdd_gap_qw));
+            memset(ts.tdd_hist, 0, sizeof(ts.tdd_hist));
+            ts.tdd_no_clock = 0;
         }
         // The ring as the sender found it, and Ring Cap's counters. Always
         // printed: with the cap off this is the measurement that sizes it.
@@ -233,6 +362,7 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
             last_sei_bytes = sb;
         }
         ts.nf = ts.nl = ts.nq = 0; ts.ns[0] = ts.ns[1] = ts.ns[2] = ts.ns[3] = 0;
+        ts.seq_first = ts.seq_last = -1;
         ts.t0 = end;
     }
 }

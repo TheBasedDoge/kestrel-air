@@ -6,7 +6,17 @@
 // end (all us, CLOCK_MONOTONIC).
 // strip: the slice's KA_SLICE_STRIP index (0..3), or -1 where the caller
 // does not know it (whole pictures).
-void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int last_slice, int strip);
+void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int last_slice, int strip,
+               int pic_seq);
+// TDD phase buckets (run 64, log-only, always on like the
+// rest of stats.c): one strip slice ready at phase_us
+// relative to window-open (video/tdd_phase.h), with its
+// queue (send start - encoder out) and write (ack - send
+// start). queue+write is host pickup + write ack - the TDD
+// wait sits inside it, conflated with airtime/resends;
+// that conflation is what the kill readout judges.
+void tstat_tdd(int strip, double phase_us, double period_us, double vlen_us,
+               uint64_t queue_us, uint64_t write_us);
 // Last slice of a picture, on the radio clock: its phase in the TDD
 // frame (us on the radio clock, modulo the frame period). Log-only.
 void tstat_phase(uint64_t ap_us, double frame_period_us);

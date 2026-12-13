@@ -18,6 +18,7 @@
 #include "video/ringcap.h"
 #include "video/race.h"
 #include "video/stats.h"
+#include "video/tdd_phase.h"
 #include "camera/image.h"
 #include "imu/imu.h"
 #include "app/state.h"
@@ -807,8 +808,34 @@ static void *send_thread(void *arg) {
         }
         uint64_t pts;
         memcpy(&pts, h + 18, 8);
-        tstat_add(pts, t_got, t_start, mono_us(), (h[KA_H_SLICE] & KA_SLICE_LAST) != 0,
-                  (h[KA_H_SLICE] & KA_SLICE_STRIP) ? (h[KA_H_SLICE] & KA_SLICE_INDEX) : -1);
+        const uint64_t t_end = mono_us();
+        const int strip = (h[KA_H_SLICE] & KA_SLICE_STRIP)
+                              ? (h[KA_H_SLICE] & KA_SLICE_INDEX) : -1;
+        uint16_t pic_seq;
+        memcpy(&pic_seq, h + KA_H_PIC, 2);
+        tstat_add(pts, t_got, t_start, t_end, (h[KA_H_SLICE] & KA_SLICE_LAST) != 0,
+                  strip, pic_seq);
+        // TDD phase buckets (run 64, log-only): this strip's
+        // ready phase (encoder-out t_got on the radio clock,
+        // relative to window-open) against its queue+write.
+        // Frame clock only - no coarse fallback, and
+        // frameclock_ap_us is mutex-guarded where ap_at's
+        // ap_track statics are read-thread only. A reframe
+        // between t_got and here can misbucket one slice;
+        // the stats window resets on a period change.
+        if (strip >= 0) {
+            double period = 0, phi = 0; unsigned gen = 0;
+            uint64_t ap = 0;
+            const double vlen = frameclock_video_len_us();
+            if (frameclock_frame(&period, &phi, &gen) == 0 &&
+                frameclock_ap_us(t_got, &ap) == 0)
+                tstat_tdd(strip, tdd_phase_open_us(ap, period, phi, vlen),
+                          period, vlen,
+                          t_start > t_got ? t_start - t_got : 0,
+                          t_end > t_start ? t_end - t_start : 0);
+            else
+                tstat_tdd(strip, -1, 0, 0, 0, 0);
+        }
         ring_release();
     }
     return NULL;
