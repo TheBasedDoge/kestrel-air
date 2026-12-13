@@ -676,17 +676,7 @@ static int codec_clock_temp_ticks;
 static int codec_clock_peak_x100;
 static int codec_clock_raised_ticks;   // 500 ms adc ticks above 300
 static int codec_clock_temp_blind;
-void camera_codec_clock_set(int mhz) {
-    // Run 33: 600 MHz gated out (device: noise then black picture
-    // until changed back + restart); 500 MHz works. Clamp 600->500.
-    if (mhz > 500) {
-        printf("camera: codec clock %d MHz requested, 600 MHz gated out - clamped to 500 MHz\n", mhz);
-        mhz = 500;
-    }
-    if (mhz != 0 && mhz != 300 && mhz != 400 && mhz != 500) {
-        fprintf(stderr, "camera: codec clock %d MHz refused\n", mhz);
-        return;
-    }
+static void codec_clock_write(int mhz) {
     const char *path = "/sys/module/wave5/parameters/codec_clock_mhz";
     FILE *f = fopen(path, "w");
     if (!f) {
@@ -711,7 +701,20 @@ void camera_codec_clock_set(int mhz) {
     f = fopen(path, "r");
     if (f) { if (!fgets(v, sizeof(v), f)) v[0] = '?', v[1] = 0; fclose(f); }
     v[strcspn(v, "\r\n")] = 0;
-    printf("camera: codec clock %d MHz (parameter reads %s)\n", mhz, v);
+    printf("camera: codec clock air commanded %d MHz actual-setting %d MHz (parameter reads %s)\n", mhz, codec_clock_mhz, v);
+}
+int camera_codec_clock_actual_mhz(void) { return codec_clock_mhz; }
+void camera_codec_clock_set(int mhz) {
+    // Run 89: external payload DEFAULT/500 only. 600 gated,
+    // 300/400/garbage refused loud, NEVER clamped to 500.
+    // 300 is thermal-revert actual via codec_clock_write only.
+    if (mhz != 0 && mhz != 500) {
+        fprintf(stderr, "camera: codec clock air %d MHz refused (DEFAULT/500 only, 600 gated, no clamp)\n", mhz);
+        return;
+    }
+    if (codec_clock_mhz == 500 && mhz == 0)
+        printf("camera: codec clock air DEFAULT requested: live register may retain 500 until reboot/power-cycle (0 write no-op)\n");
+    codec_clock_write(mhz);
 }
 void camera_codec_clock_temp_check(int temp_x100) {
     if (!codec_clock_mhz) return;
@@ -731,7 +734,7 @@ void camera_codec_clock_temp_check(int temp_x100) {
                codec_clock_mhz, temp_x100 / 100, temp_x100 % 100,
                codec_clock_peak_x100 / 100, codec_clock_peak_x100 % 100,
                codec_clock_raised_ticks / 2);
-        camera_codec_clock_set(300);
+        codec_clock_write(300);  // thermal actual only
         return;
     }
     if (++codec_clock_temp_ticks >= 20) {   // the adc thread ticks 500 ms

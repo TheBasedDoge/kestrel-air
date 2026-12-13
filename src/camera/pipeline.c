@@ -380,6 +380,7 @@ int camera_has_720p90(void) { return 0; }
 int camera_has_540p60(void) { return 0; }
 void camera_binning_filter_set(int on) { (void)on; }
 void camera_codec_clock_set(int mhz) { (void)mhz; }
+int camera_codec_clock_actual_mhz(void) { return 0; }
 void camera_codec_clock_temp_check(int temp_x100) { (void)temp_x100; }
 void camera_binned544_set(int on) { (void)on; }
 void camera_debug540_set(int variant, int pokes) { (void)variant; (void)pokes; }
