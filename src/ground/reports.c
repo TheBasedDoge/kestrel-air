@@ -179,6 +179,12 @@ static void send_info(void) {
                             * It starts off; only the ground's saved
                             * setting turns it on. */
                            "ringcap=1\nbitrateshare=1\n"
+                           /* Predictive MCS shadow (run 66):
+                            * generic - the predictor runs on
+                            * the ground, the air only records
+                            * it. Starts OFF; SHADOW actuates
+                            * nothing. */
+                           "predict=1\n"
                            /* Link Profile for this radio (KA_CMD_LINK_
                             * PROFILE): only an Open8030 radio has the
                             * profiles to switch, so only it advertises
@@ -217,6 +223,13 @@ static void send_info(void) {
                             * only the ground's saved
                             * settings move them. */
                            "stripoverlap=1\nchromaqp=1\n"
+                           /* Queue Reorder shadow (run 66):
+                            * only the AR9311 backend sends
+                            * strips, so only it snapshots
+                            * strip composition. Starts OFF;
+                            * SHADOW is log-only, FIFO
+                            * untouched. */
+                           "qreorder=1\n"
 #endif
                            ,
                            KA_VERSION, os, radio, u.release, stock,

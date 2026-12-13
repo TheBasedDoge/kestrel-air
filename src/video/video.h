@@ -47,6 +47,17 @@ void video_set_strip_overlap(int profile); // KA_CMD_STRIP_OVERLAP: rows coded
 void video_set_chroma_qp(int profile); // KA_CMD_CHROMA_QP: PPS chroma QP offset
 // (0 CURRENT untouched, the default; 1: +6, 2: +12, Cb and Cr alike);
 // sequence-init only, a change recreates the channel
+void video_set_queue_reorder(int profile); // KA_CMD_QUEUE_REORDER: cross-picture
+// queue reorder shadow (0 OFF, the default, today exactly; 1 SHADOW log-only,
+// FIFO untouched; above 1 clamps to SHADOW - no actuation in this build); live
+int  video_queue_reorder(void);    // the profile now, for the 5 s shadow line
+void video_set_predict(int profile); // KA_CMD_PREDICT: predictive MCS shadow
+// (0 OFF, the default; 1 SHADOW). The predictor runs on the ground; the air
+// unit only records the profile for its log context - no bitrate scale, no
+// MCS cap, nothing actuated in this build. Above 1 clamps to SHADOW.
+int  video_predict(void);
+int  video_strip_shape_profile(void); // Strip Shape profile now (shadow-line context)
+int  video_strip_geom_profile(void);  // Strip Geom profile now (shadow-line context)
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

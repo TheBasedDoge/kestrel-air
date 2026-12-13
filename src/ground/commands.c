@@ -250,7 +250,8 @@ void dispatch(const uint8_t *p, int len) {
         id == KA_CMD_RDO_SKIP || id == KA_CMD_STRIP_SHAPE ||
         id == KA_CMD_LOOP_FILTER || id == KA_CMD_HTS_POKE ||
         id == KA_CMD_STRIP_GEOM || id == KA_CMD_SEARCH_PRUNE ||
-        id == KA_CMD_STRIP_OVERLAP || id == KA_CMD_CHROMA_QP)
+        id == KA_CMD_STRIP_OVERLAP || id == KA_CMD_CHROMA_QP ||
+        id == KA_CMD_QUEUE_REORDER || id == KA_CMD_PREDICT)
         video_strips_kestrel_ground();
     switch (id) {
     case 0x01: if (len < 5) { puts("ground: argument missing"); break; }
@@ -393,6 +394,12 @@ void dispatch(const uint8_t *p, int len) {
     // sequence-init PPS offsets, a change recreates. Starts
     // CURRENT (untouched).
     case KA_CMD_CHROMA_QP: if (len >= 2) video_set_chroma_qp(p[1]); break;
+    // Queue Reorder (u8 profile 0 OFF / 1 SHADOW): log-only ring
+    // snapshots, FIFO untouched. Starts OFF; above 1 clamps.
+    case KA_CMD_QUEUE_REORDER: if (len >= 2) video_set_queue_reorder(p[1]); break;
+    // Predictive MCS (u8 profile 0 OFF / 1 SHADOW): the ground runs
+    // the predictor; the air records it for log context only.
+    case KA_CMD_PREDICT: if (len >= 2) video_set_predict(p[1]); break;
     // Binned 544 (u8 on/off): bench variant at the next 540p selection.
     case KA_CMD_BINNED544: if (len >= 2) camera_binned544_set(p[1] ? 1 : 0); break;
     // TEMPORARY debug540 (u8 variant, u8 pokes).

@@ -16,6 +16,7 @@
 #include "video/internal.h"
 #include "video/ring.h"
 #include "video/ringcap.h"
+#include "video/qreorder.h"
 #include "video/race.h"
 #include "video/stats.h"
 #include "video/tdd_phase.h"
@@ -125,6 +126,33 @@ void video_set_ring_cap(int ms) {
     ring_cap_apply(ms);
 }
 int video_ring_cap_ms(void) { return ring_cap_ms; }
+
+// Queue Reorder + Predictive MCS shadows (run 66): both start OFF
+// every start, never saved air-side; only the ground's saved
+// settings turn them on, and only where the info said qreorder=1 /
+// predict=1. OFF is today exactly: no snapshot calls, no extra log
+// lines. SHADOW actuates nothing - the ring stays FIFO, no header
+// byte changes, no bitrate scale or MCS cap exists to apply - and a
+// profile above SHADOW clamps to SHADOW, so actuation cannot be
+// reached from a ground that offers it early.
+static volatile int queue_reorder_profile;   // 0 OFF, 1 SHADOW
+static volatile int predict_profile;         // 0 OFF, 1 SHADOW (ground runs it)
+void video_set_queue_reorder(int profile) {
+    profile = qreorder_clamp(profile);
+    if (profile != queue_reorder_profile)
+        printf("video: queue reorder %s (shadow only, FIFO untouched)\n",
+               profile ? "SHADOW" : "off");
+    queue_reorder_profile = profile;
+}
+int video_queue_reorder(void) { return queue_reorder_profile; }
+void video_set_predict(int profile) {
+    profile = qreorder_clamp(profile);
+    if (profile != predict_profile)
+        printf("video: predictive MCS %s (ground shadow; air actuates nothing)\n",
+               profile ? "SHADOW" : "off");
+    predict_profile = profile;
+}
+int video_predict(void) { return predict_profile; }
 int video_race_rung(void) { return race_rung; }
 int video_race_trim(void) { return race_trim_permille; }
 int video_race_focus(void) { return race_rung >= 1; }
@@ -589,7 +617,32 @@ static void *read_thread(void *arg) {
         uint8_t *e = pkt + HDR;
         e[0] = 6; e[1] = KA_EXT_XOR;
         memcpy(e + 2, &x, 4);
-        ring_put(pkt, HDR + EXT + plen + 4, t_got);
+        // Queue Reorder shadow (run 66): at strip 0/1 put, snapshot
+        // the ring composition ahead of it (prev picture's bottom
+        // strips queued vs in flight) and price the overtakeable
+        // bytes at the target rate. SHADOW only; OFF takes no
+        // snapshot and the descriptor carries opp 0 / chip -2 (no
+        // snapshot), which the sender's accumulation skips.
+        const int strip_idx = f.strip ? (h[KA_H_SLICE] & KA_SLICE_INDEX) : -1;
+        uint64_t qr_opp_us = 0;
+        int qr_chip = -2;
+        if (queue_reorder_profile && strip_idx >= 0 && strip_idx <= 1) {
+            const qreorder_snap snap = ring_snapshot_ahead(seq);
+            const int tgt = radio_tgt_bitrate();
+            const uint64_t opp = qreorder_opp_us(snap.queued_bytes, tgt);
+            // Chip context: the sample Ring Cap maintains, fresh
+            // under 50 ms, else -1 (unknown, never chip-ok).
+            const int chip = chip_sample_us && t_got > chip_sample_us &&
+                                     t_got - chip_sample_us < 50000
+                                 ? chip_bytes : -1;
+            const int allow = ringcap_allowance_bytes(tgt, fps > 0 ? fps : venc_fps);
+            tstat_qreorder_snap(strip_idx, opp, snap.queued_bytes,
+                                snap.inflight_bytes, chip,
+                                qreorder_chip_ok(chip, allow), snap.trunc);
+            if (strip_idx == 0) { qr_opp_us = opp; qr_chip = chip; }
+        }
+        ring_put(pkt, HDR + EXT + plen + 4, t_got, seq, strip_idx, f.type,
+                 qr_opp_us, qr_chip);
         pkt = NULL;
 
         // fps_coef: at 50/60 fps, long exposures lower the target.
@@ -668,8 +721,9 @@ static void *send_thread(void *arg) {
     uint64_t last_chip_us = 0, last_stale_log_us = 0;
     for (;;) {
         uint32_t n;
-        uint64_t t_got;
-        uint8_t *p = ring_get(&n, &t_got, 1000);
+        uint64_t t_got, qr_opp_us = 0;
+        int qr_chip = -2;
+        uint8_t *p = ring_get(&n, &t_got, &qr_opp_us, &qr_chip, 1000);
         if (!p) continue;
         uint8_t *h = p + 4;
         uint32_t len;
@@ -815,6 +869,13 @@ static void *send_thread(void *arg) {
         memcpy(&pic_seq, h + KA_H_PIC, 2);
         tstat_add(pts, t_got, t_start, t_end, (h[KA_H_SLICE] & KA_SLICE_LAST) != 0,
                   strip, pic_seq);
+        // Queue Reorder shadow: strip 0's measured queue time beside
+        // the opportunity bound taken at its put (qr_chip -2: no
+        // snapshot was taken - OFF, or not strip 0). A stale-dropped
+        // strip 0 never reaches here; the line's queue n beside pics
+        // shows that gap.
+        if (strip == 0 && qr_chip != -2)
+            tstat_qreorder_queue(qr_opp_us, t_start > t_got ? t_start - t_got : 0);
         // TDD phase buckets (run 64, log-only): this strip's
         // ready phase (encoder-out t_got on the radio clock,
         // relative to window-open) against its queue+write.

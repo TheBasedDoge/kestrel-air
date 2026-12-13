@@ -31,6 +31,7 @@ void test_strip_geom(void);
 void test_search_prune(void);
 void test_strip_overlap(void);
 void test_chroma_qp(void);
+void test_qreorder(void);
 void test_tdd_phase(void);
 void test_queue_pct(void);
 void test_led(void);

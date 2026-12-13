@@ -13,8 +13,11 @@
 static uint8_t *ring;
 
 int ring_init(void) { return (ring = malloc(RING)) ? 0 : -1; }
-static struct { uint32_t off, len; uint64_t t_got; } q[QMAX];
+static struct { uint32_t off, len; uint64_t t_got;
+                uint16_t pic; int strip, type;
+                uint64_t opp_us; int chip_bytes; } q[QMAX];
 static int qh, qt;
+static int sender_idx = -1;   // descriptor the sender owns (ring_get..release), -1 none
 static uint32_t wr;                     // next write offset
 static pthread_mutex_t rmtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rcv = PTHREAD_COND_INITIALIZER;
@@ -51,18 +54,44 @@ uint8_t *ring_reserve(uint32_t n) {
     return p;
 }
 
-void ring_put(uint8_t *p, uint32_t len, uint64_t t_got) {
+void ring_put(uint8_t *p, uint32_t len, uint64_t t_got, uint16_t pic,
+              int strip, int type, uint64_t opp_us, int chip_bytes) {
     pthread_mutex_lock(&rmtx);
     q[qt].off = (uint32_t)(p - ring);
     q[qt].len = len;
     q[qt].t_got = t_got;
+    q[qt].pic = pic;
+    q[qt].strip = strip;
+    q[qt].type = type;
+    q[qt].opp_us = opp_us;
+    q[qt].chip_bytes = chip_bytes;
     qt = (qt + 1) % QMAX;
     wr = q[(qt + QMAX - 1) % QMAX].off + len;
     pthread_cond_signal(&rcv);
     pthread_mutex_unlock(&rmtx);
 }
 
-uint8_t *ring_get(uint32_t *len, uint64_t *t_got, int timeout_ms) {
+qreorder_snap ring_snapshot_ahead(uint16_t pic) {
+    qreorder_desc d[QREORDER_WALK_MAX];
+    pthread_mutex_lock(&rmtx);
+    int n = ring_count();
+    int walk = n > QREORDER_WALK_MAX ? QREORDER_WALK_MAX : n;
+    for (int i = 0; i < walk; i++) {
+        int idx = (qh + i) % QMAX;
+        d[i].pic = q[idx].pic;
+        d[i].strip = q[idx].strip;
+        d[i].type = q[idx].type;
+        d[i].len = q[idx].len;
+        d[i].t_got = q[idx].t_got;
+        d[i].sender_owned = idx == sender_idx;
+    }
+    pthread_mutex_unlock(&rmtx);
+    // n past the cap: qreorder_snapshot flags the truncation itself.
+    return qreorder_snapshot(d, n > QREORDER_WALK_MAX ? QREORDER_WALK_MAX + 1 : n, pic);
+}
+
+uint8_t *ring_get(uint32_t *len, uint64_t *t_got, uint64_t *opp_us,
+                  int *chip_bytes, int timeout_ms) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += timeout_ms / 1000;
@@ -74,7 +103,10 @@ uint8_t *ring_get(uint32_t *len, uint64_t *t_got, int timeout_ms) {
     uint8_t *p = ring + q[qh].off;
     *len = q[qh].len;
     *t_got = q[qh].t_got;
+    if (opp_us) *opp_us = q[qh].opp_us;
+    if (chip_bytes) *chip_bytes = q[qh].chip_bytes;
     sender_busy = 1;
+    sender_idx = qh;
     pthread_mutex_unlock(&rmtx);
     return p;
 }
@@ -83,6 +115,7 @@ void ring_release(void) {
     pthread_mutex_lock(&rmtx);
     qh = (qh + 1) % QMAX;
     sender_busy = 0;
+    sender_idx = -1;
     pthread_mutex_unlock(&rmtx);
 }
 
@@ -95,6 +128,7 @@ void ring_flush(int ms) {
         pthread_mutex_lock(&rmtx);
         if (!sender_busy) {
             qh = qt = 0;
+            sender_idx = -1;
             wr = 0;
             ok = 1;
         }

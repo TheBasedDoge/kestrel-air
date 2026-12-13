@@ -41,7 +41,14 @@ static struct { int first[TSTAT], last[TSTAT], queue[TSTAT], write[TSTAT], nf, n
                 uint64_t tdd_win_qw[4], tdd_gap_qw[4];
                 unsigned tdd_hist[2][TDD_HIST16];
                 double tdd_period_us, tdd_vlen_us;
-                unsigned tdd_no_clock; } ts = { .seq_first = -1, .seq_last = -1 };
+                unsigned tdd_no_clock;
+                // Queue Reorder shadow (run 66): strip-0 snapshots
+                // this window. opp/queued/queue/realised samples for
+                // percentiles; the gate counts beside them.
+                int qr_opp[TSTAT], qr_queued[TSTAT], qr_queue[TSTAT], qr_real[TSTAT];
+                int nqr, nqrq;
+                unsigned qr_pics, qr_ge[5], qr_inflight_only, qr_chip_over;
+                unsigned qr_ge1_chipok, qr_strip1_ge1, qr_trunc; } ts = { .seq_first = -1, .seq_last = -1 };
 
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
@@ -79,6 +86,35 @@ void tstat_ring_sample(int depth, uint64_t head_age_us, int chip_bytes,
     }
     if (chip_age_us >= 0 && ts.nchip_age < TSTAT)
         ts.chip_age[ts.nchip_age++] = (int)chip_age_us;
+}
+
+void tstat_qreorder_snap(int strip, uint64_t opp_us, uint32_t queued_bytes,
+                         uint32_t inflight_bytes, int chip_bytes, int chip_ok,
+                         int trunc) {
+    if (trunc) ts.qr_trunc++;
+    if (strip == 1) {
+        if (opp_us >= 1000) ts.qr_strip1_ge1++;
+        return;
+    }
+    if (strip != 0) return;
+    ts.qr_pics++;
+    static const uint64_t ge[] = {250, 500, 1000, 2000, 4000};
+    for (int i = 0; i < 5; i++) if (opp_us >= ge[i]) ts.qr_ge[i]++;
+    if (!queued_bytes && inflight_bytes) ts.qr_inflight_only++;
+    if (chip_bytes >= 0 && !chip_ok) ts.qr_chip_over++;
+    if (opp_us >= 1000 && chip_ok) ts.qr_ge1_chipok++;
+    if (ts.nqr < TSTAT) {
+        ts.qr_opp[ts.nqr] = (int)opp_us;
+        ts.qr_queued[ts.nqr++] = (int)queued_bytes;
+    }
+}
+
+void tstat_qreorder_queue(uint64_t opp_us, uint64_t queue_us) {
+    if (ts.nqrq >= TSTAT) return;
+    ts.qr_queue[ts.nqrq] = (int)queue_us;
+    // Realised bound: saving can exceed neither the opportunity nor
+    // the queue time actually waited.
+    ts.qr_real[ts.nqrq++] = (int)(opp_us < queue_us ? opp_us : queue_us);
 }
 
 void tstat_tdd(int strip, double phase_us, double period_us, double vlen_us,
@@ -330,6 +366,48 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
             if (video_race_rung() >= 0)
                 printf("  race R%d trim %d permille\n",
                        video_race_rung(), video_race_trim());
+            // Queue Reorder shadow (run 66): printed only where a
+            // snapshot was taken this window (SHADOW; OFF takes none
+            // and prints nothing - today exactly). Shape/geom/cap/
+            // tgt/mcs context is mandatory: the opportunity rate is
+            // not comparable across those cells without it. Gate
+            // (pre-registered): proceed only if >=3% of pictures
+            // opp>=1ms chip-ok or p99 opp>=2ms chip-ok over >=2
+            // range flights + one clean; kill if <1% reach
+            // opp>=0.5ms chip-ok at range.
+            if (ts.qr_pics) {
+                double o50 = -1, o95 = -1, o99 = -1, omax = -1, qb95 = -1;
+                if (ts.nqr) {
+                    qsort(ts.qr_opp, ts.nqr, sizeof(int), cmp_int);
+                    qsort(ts.qr_queued, ts.nqr, sizeof(int), cmp_int);
+                    o50 = tstat_pct_sorted(ts.qr_opp, ts.nqr, 500) / 1000.0;
+                    o95 = tstat_pct_sorted(ts.qr_opp, ts.nqr, 950) / 1000.0;
+                    o99 = tstat_pct_sorted(ts.qr_opp, ts.nqr, 990) / 1000.0;
+                    omax = ts.qr_opp[ts.nqr - 1] / 1000.0;
+                    qb95 = tstat_pct_sorted(ts.qr_queued, ts.nqr, 950);
+                }
+                double q95 = -1, r95 = -1;
+                if (ts.nqrq) {
+                    qsort(ts.qr_queue, ts.nqrq, sizeof(int), cmp_int);
+                    qsort(ts.qr_real, ts.nqrq, sizeof(int), cmp_int);
+                    q95 = tstat_pct_sorted(ts.qr_queue, ts.nqrq, 950) / 1000.0;
+                    r95 = tstat_pct_sorted(ts.qr_real, ts.nqrq, 950) / 1000.0;
+                }
+                printf("  qreorder shadow: pics %u opp>=0.25/0.5/1/2/4ms %u/%u/%u/%u/%u "
+                       "opp p50 %.2f p95 %.2f p99 %.2f max %.2f ms, prev-bottom queued B p95 %.0f "
+                       "inflight-only %u, chip-over pics %u opp>=1ms&chip-ok %u, strip1 opp>=1ms %u, "
+                       "trunc %u, strip0 queue p95 %.2f realised-bound p95 %.2f ms (n=%d), "
+                       "shape %d geom %d cap %d tgt %d kbps mcs %d predict %d\n",
+                       ts.qr_pics, ts.qr_ge[0], ts.qr_ge[1], ts.qr_ge[2], ts.qr_ge[3], ts.qr_ge[4],
+                       o50, o95, o99, omax, qb95, ts.qr_inflight_only, ts.qr_chip_over,
+                       ts.qr_ge1_chipok, ts.qr_strip1_ge1, ts.qr_trunc, q95, r95, ts.nqrq,
+                       video_strip_shape_profile(), video_strip_geom_profile(), cap,
+                       radio_tgt_bitrate(), radio_mcs(), video_predict());
+                ts.nqr = ts.nqrq = 0;
+                ts.qr_pics = ts.qr_inflight_only = ts.qr_chip_over = 0;
+                ts.qr_ge1_chipok = ts.qr_strip1_ge1 = ts.qr_trunc = 0;
+                memset(ts.qr_ge, 0, sizeof(ts.qr_ge));
+            }
             ts.nha = ts.nchip = ts.ndepth = 0;
             ts.neff = ts.nchip_age = 0;
             ts.would8 = ts.would4 = 0;

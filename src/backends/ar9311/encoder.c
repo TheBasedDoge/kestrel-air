@@ -686,6 +686,10 @@ static int shape_profile(void) {
     return strip_shape_clamp(shape_set >= 0 ? shape_set
                                             : env_int("KA_STRIP_SHAPE", 0));
 }
+// For the Queue Reorder shadow line's context (run 66): an opportunity
+// rate is not comparable across Shape/Geom cells without them.
+int video_strip_shape_profile(void) { return shape_profile(); }
+int video_strip_geom_profile(void) { return geom_profile(); }
 
 // A strip's share of the bitrate: its share of the rows coded (the overlaps
 // counted in each strip that codes them), shaped by the Strip Shape

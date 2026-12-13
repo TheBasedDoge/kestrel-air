@@ -30,6 +30,17 @@ void tstat_phase(uint64_t ap_us, double frame_period_us);
 // counts at 8/4 ms.
 void tstat_ring_sample(int depth, uint64_t head_age_us, int chip_bytes,
                        int64_t eff_age_us, int64_t chip_age_us);
+// Queue Reorder shadow (run 66, SHADOW only - never called OFF): one
+// strip-0 (strip 1: the profile-3 question, counted apart) snapshot at
+// ring_put: the opportunity bound opp_us, the prev-bottom queued /
+// in-flight bytes behind it, the chip sample at put (-1: none fresh)
+// and whether it was chip-ok, and a truncated walk. And, from the
+// send thread, that strip 0's measured queue time beside its bound:
+// realised saving can exceed neither, so both distributions print.
+void tstat_qreorder_snap(int strip, uint64_t opp_us, uint32_t queued_bytes,
+                         uint32_t inflight_bytes, int chip_bytes, int chip_ok,
+                         int trunc);
+void tstat_qreorder_queue(uint64_t opp_us, uint64_t queue_us);
 
 // Ring Cap's counters since the last 5 s line (video.c owns them, the
 // timing print reads and resets them): pauses and their total length,

@@ -361,6 +361,37 @@
                                // chromaqp=1 in its info. 0x5b is
                                // the next free command after
                                // Strip Overlap's 0x5a.
+#define KA_CMD_QUEUE_REORDER 0x5c // u8 profile: VIDEO > Queue
+                               // Reorder (run 66, shadow
+                               // stage Q0). 0 OFF (the
+                               // default, today exactly),
+                               // 1 SHADOW: log-only ring-
+                               // composition snapshots at
+                               // strip 0/1 put, FIFO
+                               // untouched, no header byte
+                               // changed. Actuation profiles
+                               // do not exist in this build;
+                               // above 1 clamps to SHADOW.
+                               // Starts OFF every start. An
+                               // air unit that takes it says
+                               // qreorder=1 in its info.
+                               // 0x5c is the next free command
+                               // after Chroma QP's 0x5b.
+#define KA_CMD_PREDICT 0x5d // u8 profile: VIDEO > Predictive
+                               // MCS (run 66, shadow stage
+                               // P1). 0 OFF (the default),
+                               // 1 SHADOW. The predictor runs
+                               // on the ground; the air unit
+                               // only records the profile
+                               // for its log context - no
+                               // bitrate scale, no MCS cap,
+                               // nothing actuated. Above 1
+                               // clamps to SHADOW. Starts OFF
+                               // every start. An air unit
+                               // that takes it says
+                               // predict=1 in its info. 0x5d
+                               // is the next free command
+                               // after Queue Reorder's 0x5c.
 #define KA_CMD_BITRATE_SHARE 0x53 // u32 LE permille: VIDEO > Bitrate
                                // Share, the A/B test setting (run 44).
                                // 0 = CURRENT (the default: today's
