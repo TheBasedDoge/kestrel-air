@@ -9,6 +9,8 @@
 #include "video/strip_shape.h"
 #include "video/strip_geom.h"
 #include "video/search_prune.h"
+#include "video/strip_overlap.h"
+#include "video/chroma_qp.h"
 #include "camera/image.h"
 #include "backends/ar9311/camera.h"
 #include "app/state.h"
@@ -156,6 +158,7 @@ static int early_frac_eff_running, early_floor_running;   // the marks' fraction
 static int rdo_running, shape_running;   // run 61: what this channel runs (below)
 static int lf_off_running;               // run 62: loop filter off in this channel (below)
 static int geom_running, prune_running;  // run 63: strip geometry / search prune (below)
+static int ov_running, chroma_running;   // run 65: overlap rows wanted / chroma QP profile (below)
 static const char *early_variant_running = "1080p";       // 540 variant class, for the log
 static void enc_timing_submit(int k, uint64_t stamp_us, uint64_t submit_us)
 {
@@ -208,14 +211,18 @@ static void enc_timing_out(unsigned k, uint64_t stamp_us, uint64_t out_us, int p
     // state calibrates nothing either. Run 62 adds lf (1 = loop
     // filter on/today, 0 = off) for the same reason. Run 63 adds
     // geom/prune likewise - a FRONT window's span grows by design
-    // and a prune window's saving is the whole question.
+    // and a prune window's saving is the whole question. Run 65
+    // adds ov (rows past each join; 16 today, 8 the experiment,
+    // env bench values as themselves) and chroma (profile) - an
+    // overlap window's rows and a chroma window's saving are the
+    // whole questions there.
     printf("video: strip encode submit->out ms mean %s min %s max %s (%u pictures, "
-           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d lf %d geom %d prune %d) "
+           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d lf %d geom %d prune %d ov %d chroma %d) "
            "coded KB/strip mean %s max %s, picture mean %.1f max %.1f\n",
            mean_s, min_s, max_s, enc_pictures, width, height,
            early_variant_running, nstrips, early_frac_eff_running,
            early_floor_running, rdo_running, shape_running, !lf_off_running,
-           geom_running, prune_running,
+           geom_running, prune_running, ov_running, chroma_running,
            kb_s, kbmax_s,
            enc_pictures ? bytes_all / 1024.0 / (double)enc_pictures : 0.0,
            enc_pic_bytes_max / 1024.0);
@@ -644,6 +651,36 @@ static int prune_profile(void) {
     return search_prune_clamp(prune_set >= 0 ? prune_set
                                              : env_int("KA_SEARCH_PRUNE", 0));
 }
+// Strip Overlap (VIDEO > Strip Overlap, KA_CMD_STRIP_OVERLAP,
+// run 65): rows coded past each strip join (video/strip_overlap.h).
+// 16 (the default) is today exactly; 8 codes 48 fewer rows a
+// picture at 1080p 4 strips and moves the last strip too. The
+// overlap rides the packet header, so the ground joiner is
+// unchanged. Create-time geometry, so a change recreates. -1 while
+// no command has come, when the env bench override applies
+// (KA_STRIP_OVERLAP rows: 0/8/16/24/32 honoured, anything else 16 -
+// before run 65 an invalid value silently yielded 0, seam mode by
+// typo). ov_running (above) is the rows the channel was created
+// wanting, env bench values as themselves, so a menu 16 after an
+// env 0 still recreates; strip_ov is what the strips actually code
+// (0 for whole pictures).
+static int ov_set = -1;
+static int ov_wanted_rows(void) {
+    return ov_set >= 0 ? strip_overlap_rows(ov_set)
+                       : strip_overlap_env_rows(env_int("KA_STRIP_OVERLAP", 16));
+}
+// Chroma QP (VIDEO > Chroma QP, KA_CMD_CHROMA_QP, run 65): PPS
+// cb/cr QP offsets (video/chroma_qp.h). CURRENT (the default) sets
+// nothing - vendor byte-for-byte. Read at sequence init, so a
+// change recreates. -1 while no command has come (env bench
+// override KA_CHROMA_QP, a profile, so env and menu cells are the
+// same cells); chroma_running is what the channel runs, after the
+// strip-0-refusal fallback in encoder_create.
+static int chroma_set = -1, chroma_kernel = 1;
+static int chroma_profile(void) {
+    return chroma_qp_clamp(chroma_set >= 0 ? chroma_set
+                                           : env_int("KA_CHROMA_QP", 0));
+}
 static int shape_set = -1;
 static int shape_profile(void) {
     return strip_shape_clamp(shape_set >= 0 ? shape_set
@@ -787,6 +824,32 @@ static int encoder_create(int k, const char *path, const struct v4l2_format *cf,
 			prune_kernel = prune_running = 0;
 		}
 	}
+	// Chroma QP, only when the profile asks for an offset:
+	// CURRENT sets nothing, so the default path is identical to
+	// before the toggle existed. TRAP: the control is named
+	// H264_CHROMA_QP_INDEX_OFFSET, but on this driver the H.264
+	// name is a lie in our favour - s_ctrl writes both
+	// chroma_cb_qp_offset and chroma_cr_qp_offset (one value, both
+	// channels), the open-param copy is not std-gated, and
+	// sequence init packs them into the PPS_PARAM register bits
+	// the HEVC PPS carries as pps_cb/cr_qp_offset, written for
+	// HEVC and AVC alike. Do not "fix" it to a nonexistent HEVC
+	// CID. Whether the firmware honours the bits on the HEVC path
+	// is the bench's first gate (parse the PPS from a DVR capture;
+	// absent offset kills the item whatever the timings say).
+	// Strip 0 refusing falls back to CURRENT for every strip (the
+	// offset put back to 0 first, best effort); a later strip
+	// refusing after strip 0 accepted is a create_fail.
+	if (chroma_qp_offset(chroma_running) &&
+	    set_control(s->fd,
+			V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET,
+			chroma_qp_offset(chroma_running))) {
+		if (k) return create_fail("chroma qp on a strip");
+		perror("chroma qp refused, CURRENT chroma (today)");
+		(void)set_control(s->fd,
+			V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET, 0);
+		chroma_kernel = chroma_running = 0;
+	}
 	if (!k) ir_on = ir_wanted() && ir_kernel;
 	// The band sweeps the encoder's own CTU rows (a strip's in fewer
 	// pictures), or a strip's CTU columns.
@@ -926,8 +989,11 @@ int venc_create(int kbps) {
 		nstrips = strips_wanted > 1 ? strips_wanted : 1;
 		if (nstrips > strips_max()) nstrips = strips_max();
 		if ((unsigned)nstrips > rows) nstrips = (int)rows;
-		const int ov = env_int("KA_STRIP_OVERLAP", 16);
-		strip_ov = nstrips > 1 && ov > 0 && ov <= 32 && ov % 8 == 0 ? (unsigned)ov : 0;
+		// Strip Overlap (run 65): the menu profile if a command
+		// has come, else the validated env rows (invalid -> 16,
+		// never the old silent 0). Whole pictures code no overlap.
+		ov_running = ov_wanted_rows();
+		strip_ov = nstrips > 1 ? (unsigned)ov_running : 0;
 		unsigned y = 0;
 		for (int k = 0; k < nstrips; k++) {
 			// Strip Geom (run 63): FRONT1/FRONT2 replace the
@@ -1028,16 +1094,18 @@ int venc_create(int kbps) {
 		lf_off_running = lf_off_wanted() && lf_kernel;
 		geom_running = geom_profile();
 		prune_running = prune_kernel ? prune_profile() : 0;
+		chroma_running = chroma_kernel ? chroma_profile() : 0;
 		// The settings record (run 38): one line per channel naming
 		// what a bench log's timing windows ran under.
 		printf("video: settings record: %dx%d@%d %s strips %d early requested %d "
 		       "effective %d floor %d per mille whole-row %d, %d kbps "
-		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d lf %d geom %d prune %d\n",
+		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d lf %d geom %d prune %d ov %d chroma %d\n",
 		       width, height, src_fps, early_variant_running, nstrips,
 		       frac_req, frac, floor, nstrips == 1 ? early_row : 0, kbps,
 		       image_max_exposure_us, image_antiflicker_hz(),
 		       cfg_get("cam_3dnr_strength", 1), rdo_running, shape_running,
-		       !lf_off_running, geom_running, prune_running);
+		       !lf_off_running, geom_running, prune_running, ov_running,
+		       chroma_running);
 	}
 	if (request_buffers(capture_fd, CAPTURE, MMAP)) return -1;
 	for (unsigned int i = 0; i < BUFFERS; i++) {
@@ -1073,15 +1141,15 @@ int venc_create(int kbps) {
     enc_timing_reset();   // ditto: no submits or aggregates carried over
     enabled=1; warmup=8; progress=mono_us();
     if (nstrips == 1)
-        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d lf %d prune %d, capture stamps %u us late\n",
-               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,!lf_off_running,prune_running,capture_lag_us);
+        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d lf %d prune %d chroma %d, capture stamps %u us late\n",
+               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,!lf_off_running,prune_running,chroma_running,capture_lag_us);
     else {
         char rows[64], shares[64]; int at=0, sh=0;
         for (int k=0;k<nstrips;k++) at+=snprintf(rows+at,sizeof(rows)-(size_t)at,"%s%u",k?"/":"",strip[k].h);
         for (int k=0;k<nstrips;k++) sh+=snprintf(shares+sh,sizeof(shares)-(size_t)sh,"%s%d",k?"/":"",strip_kbps(kbps,k));
-        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d lf %d geom %d prune %d strip kbps %s, capture stamps %u us late\n",
+        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d lf %d geom %d prune %d chroma %d strip kbps %s, capture stamps %u us late\n",
                width,height,src_fps,kbps,nstrips,rows,strip_ov,
-               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,!lf_off_running,geom_running,prune_running,shares,capture_lag_us);
+               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,!lf_off_running,geom_running,prune_running,chroma_running,shares,capture_lag_us);
     }
     return 0;
 }
@@ -1584,6 +1652,54 @@ void video_set_search_prune(int profile) {
                    profile,
                    profile == 1 ? "MERGE1" : profile == 2 ? "TMVP0" :
                    profile == 3 ? "BOTH" : "CURRENT",
+                   runs);
+            __sync_synchronize();
+            venc_recreate = 1;
+        }
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
+/* Strip Overlap, live from the ground (VIDEO > Strip Overlap,
+ * KA_CMD_STRIP_OVERLAP). Geometry is create-time, so a change to a
+ * running channel recreates it between pictures, as Strip Geom
+ * does; a change before the channel runs is just kept for the
+ * create. Compared in rows against ov_running, so a menu 16 after
+ * an env-bench 0/24/32 recreates too, and re-sending the running
+ * rows never does. Recreated whatever the current mode: whole
+ * pictures code no overlap either way, but the log line must not
+ * promise rows this mode will not run. Runs on ground.c's
+ * rx_thread; publish under venc_mtx. */
+void video_set_strip_overlap(int profile) {
+    profile = strip_overlap_clamp(profile);
+    pthread_mutex_lock(&venc_mtx);
+    {
+        const int rows = strip_overlap_rows(profile);
+        const int runs = venc_running ? ov_running : -1;
+        ov_set = profile;
+        if (venc_running && rows != runs) {
+            printf("video: strip overlap %d rows (was %d) - channel recreated\n",
+                   rows, runs);
+            __sync_synchronize();
+            venc_recreate = 1;
+        }
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
+/* Chroma QP, live from the ground (VIDEO > Chroma QP,
+ * KA_CMD_CHROMA_QP). Sequence-init only, so a change to a running
+ * channel recreates it between pictures, as Search Prune does; a
+ * change before the channel runs is just kept for the create.
+ * Runs on ground.c's rx_thread; publish under venc_mtx. */
+void video_set_chroma_qp(int profile) {
+    profile = chroma_qp_clamp(profile);
+    pthread_mutex_lock(&venc_mtx);
+    {
+        const int runs = venc_running ? chroma_running : -1;
+        chroma_set = profile;
+        if (venc_running && profile != runs) {
+            printf("video: chroma qp %d (%s, was %d) - channel recreated\n",
+                   profile,
+                   profile == 1 ? "+6" : profile == 2 ? "+12" : "CURRENT",
                    runs);
             __sync_synchronize();
             venc_recreate = 1;

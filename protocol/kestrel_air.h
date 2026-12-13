@@ -331,6 +331,36 @@
                                // info. 0x59 is the next free
                                // command after Strip Geom's
                                // 0x58.
+#define KA_CMD_STRIP_OVERLAP 0x5a // u8 profile: VIDEO > Strip
+                               // Overlap (run 65). 0 is 16 rows
+                               // coded past each strip join (the
+                               // default, today exactly), 1 is 8
+                               // (48 fewer coded rows a picture
+                               // at 1080p 4 strips; the seam
+                               // check is the verdict). The
+                               // overlap rides every strip
+                               // packet's header byte
+                               // (KA_H_STRIP_OV), so the ground
+                               // joiner needs no change.
+                               // Create-time geometry, so a
+                               // change recreates the channel.
+                               // Starts 16 every start. An air
+                               // unit that takes it says
+                               // stripoverlap=1 in its info.
+                               // 0x5a is the next free command
+                               // after Search Prune's 0x59.
+#define KA_CMD_CHROMA_QP 0x5b // u8 profile: VIDEO > Chroma QP
+                               // (run 65). 0 CURRENT (the
+                               // default: PPS chroma QP offsets
+                               // untouched, byte-identical), 1
+                               // +6, 2 +12 (both Cb and Cr).
+                               // Sequence-init only, so a
+                               // change recreates the channel.
+                               // Starts CURRENT every start. An
+                               // air unit that takes it says
+                               // chromaqp=1 in its info. 0x5b is
+                               // the next free command after
+                               // Strip Overlap's 0x5a.
 #define KA_CMD_BITRATE_SHARE 0x53 // u32 LE permille: VIDEO > Bitrate
                                // Share, the A/B test setting (run 44).
                                // 0 = CURRENT (the default: today's

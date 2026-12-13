@@ -29,8 +29,8 @@ void test_protocol(void) {
     CHECK(KA_PKT_OVERHEAD == 62);
 
     // Our ground commands: one each, none reused (0x50/0x51 are the
-    // air's KA_MSG_INFO/FRAME). Search Prune (0x59) is the last;
-    // the next one takes 0x5a.
+    // air's KA_MSG_INFO/FRAME). Chroma QP (0x5b) is the last; the
+    // next one takes 0x5c.
     CHECK(KA_CMD_MAX_KBPS == 0x40 && KA_CMD_MAX_BW == 0x41 && KA_CMD_LOGS == 0x42 &&
           KA_CMD_MAX_EXP == 0x43 && KA_CMD_STRIPS == 0x44 && KA_CMD_ANTIFLICKER == 0x45 &&
           KA_CMD_EARLY_STRIP_FRAC == 0x46 && KA_CMD_GENLOCK == 0x47 &&
@@ -41,5 +41,6 @@ void test_protocol(void) {
           KA_CMD_CODEC_CLOCK == 0x52 && KA_CMD_BITRATE_SHARE == 0x53 &&
           KA_CMD_RDO_SKIP == 0x54 && KA_CMD_STRIP_SHAPE == 0x55 &&
           KA_CMD_LOOP_FILTER == 0x56 && KA_CMD_HTS_POKE == 0x57 &&
-          KA_CMD_STRIP_GEOM == 0x58 && KA_CMD_SEARCH_PRUNE == 0x59);
+          KA_CMD_STRIP_GEOM == 0x58 && KA_CMD_SEARCH_PRUNE == 0x59 &&
+          KA_CMD_STRIP_OVERLAP == 0x5a && KA_CMD_CHROMA_QP == 0x5b);
 }

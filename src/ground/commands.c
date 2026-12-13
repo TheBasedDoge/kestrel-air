@@ -249,7 +249,8 @@ void dispatch(const uint8_t *p, int len) {
         id == KA_CMD_CODEC_CLOCK || id == KA_CMD_BITRATE_SHARE ||
         id == KA_CMD_RDO_SKIP || id == KA_CMD_STRIP_SHAPE ||
         id == KA_CMD_LOOP_FILTER || id == KA_CMD_HTS_POKE ||
-        id == KA_CMD_STRIP_GEOM || id == KA_CMD_SEARCH_PRUNE)
+        id == KA_CMD_STRIP_GEOM || id == KA_CMD_SEARCH_PRUNE ||
+        id == KA_CMD_STRIP_OVERLAP || id == KA_CMD_CHROMA_QP)
         video_strips_kestrel_ground();
     switch (id) {
     case 0x01: if (len < 5) { puts("ground: argument missing"); break; }
@@ -385,6 +386,13 @@ void dispatch(const uint8_t *p, int len) {
     // 3 BOTH): sequence-init controls, a change recreates. Starts
     // CURRENT (vendor, controls untouched).
     case KA_CMD_SEARCH_PRUNE: if (len >= 2) video_set_search_prune(p[1]); break;
+    // Strip Overlap (u8 profile 0: 16 rows today / 1: 8 rows):
+    // create-time geometry, a change recreates. Starts 16.
+    case KA_CMD_STRIP_OVERLAP: if (len >= 2) video_set_strip_overlap(p[1]); break;
+    // Chroma QP (u8 profile 0 CURRENT / 1 +6 / 2 +12):
+    // sequence-init PPS offsets, a change recreates. Starts
+    // CURRENT (untouched).
+    case KA_CMD_CHROMA_QP: if (len >= 2) video_set_chroma_qp(p[1]); break;
     // Binned 544 (u8 on/off): bench variant at the next 540p selection.
     case KA_CMD_BINNED544: if (len >= 2) camera_binned544_set(p[1] ? 1 : 0); break;
     // TEMPORARY debug540 (u8 variant, u8 pokes).

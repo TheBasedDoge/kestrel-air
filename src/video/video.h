@@ -41,6 +41,12 @@ void video_set_strip_geom(int profile); // KA_CMD_STRIP_GEOM: strip CTU-row spli
 void video_set_search_prune(int profile); // KA_CMD_SEARCH_PRUNE: encoder search
 // pruning stage 1 (0 CURRENT vendor, the default; 1 MERGE1, 2 TMVP0, 3 BOTH);
 // sequence-init only, a change recreates the channel
+void video_set_strip_overlap(int profile); // KA_CMD_STRIP_OVERLAP: rows coded
+// past each strip join (0: 16, today exactly, the default; 1: 8); create-time
+// geometry, a change recreates the channel
+void video_set_chroma_qp(int profile); // KA_CMD_CHROMA_QP: PPS chroma QP offset
+// (0 CURRENT untouched, the default; 1: +6, 2: +12, Cb and Cr alike);
+// sequence-init only, a change recreates the channel
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

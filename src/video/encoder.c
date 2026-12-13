@@ -232,6 +232,8 @@ void video_set_strip_shape(int profile) { (void)profile; }
 void video_set_loop_filter(int on) { (void)on; }
 void video_set_strip_geom(int profile) { (void)profile; }
 void video_set_search_prune(int profile) { (void)profile; }
+void video_set_strip_overlap(int profile) { (void)profile; }
+void video_set_chroma_qp(int profile) { (void)profile; }
 void video_strips_link(int up) { (void)up; }
 void video_strips_kestrel_ground(void) { }
 void video_strips(int *now, int *max) { *now = *max = 1; }

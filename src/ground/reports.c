@@ -210,6 +210,13 @@ static void send_info(void) {
                             * the ground's saved settings move
                             * them. */
                            "stripgeom=1\nsearchprune=1\n"
+                           /* Strip Overlap + Chroma QP (run
+                            * 65): only the AR9311 Wave5
+                            * encoder has them. Both start
+                            * at today (16 rows / CURRENT);
+                            * only the ground's saved
+                            * settings move them. */
+                           "stripoverlap=1\nchromaqp=1\n"
 #endif
                            ,
                            KA_VERSION, os, radio, u.release, stock,
