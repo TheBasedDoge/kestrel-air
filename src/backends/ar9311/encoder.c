@@ -1104,7 +1104,7 @@ int venc_create(int kbps) {
 		// The settings record (run 38): one line per channel naming
 		// what a bench log's timing windows ran under.
 		printf("video: settings record: %dx%d@%d %s strips %d early requested %d "
-		       effective %d floor %d per mille whole-row %d codec-clock-air-actual %d MHz, %d kbps "
+		       "effective %d floor %d per mille whole-row %d codec-clock-air-actual %d MHz, %d kbps "
 		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d lf %d geom %d prune %d ov %d chroma %d\n",
 		       width, height, src_fps, early_variant_running, nstrips,
 		       frac_req, frac, floor, nstrips == 1 ? early_row : 0, camera_codec_clock_actual_mhz(), kbps,
