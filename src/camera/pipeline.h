@@ -25,6 +25,9 @@ void camera_codec_clock_set(int mhz);         // ours: Wave521C codec clock MHz 
 void camera_codec_clock_temp_check(int temp_x100); // temp log + 100 C revert while raised
 void camera_binned544_set(int on);            // ours: bench binned 960x544 at next 540p selection (KA_CMD_BINNED544); off = scaler
 void camera_debug540_set(int variant, int pokes); // TEMPORARY debug540 variant+pokes (KA_CMD_DEBUG540); 0 = normal
+void camera_hts_poke_set(int hts);   // TEMPORARY HTS poke (KA_CMD_HTS_POKE, run 62): 2240 normal .. 1960, whitelist; session-only, Camera Lock OFF
+void camera_hts_poke_tick(void);     // 500 ms adc tick: counter deltas while poked (hts_poke.h)
+int  camera_hts_poke(void);          // the HTS now (2240: normal); camera lock refuses while != 2240
 int  camera_has_864p144(void);                // ours: and 864p144 (the OS02K10's 1536x864 window at 144 fps)
 int  camera_sensor_probe(void);               // ours: find the sensor before the first pipeline
 uint32_t camera_readout_us(void);             // ours: the sensor's readout of the picture's rows, us

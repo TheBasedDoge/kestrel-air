@@ -24,6 +24,7 @@ int main(void) {
     test_race();
     test_early_floor();
     test_strip_shape();
+    test_hts_poke();
     test_queue_pct();
     test_led();
     test_imu();

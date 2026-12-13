@@ -59,6 +59,7 @@ void *r_adc_thread(void *arg) {
         int t = platform_cpu_temp_x100();
         shared.cpu_temp_x100 = t;
         camera_codec_clock_temp_check(t);   // INT_MIN too: it says once that the revert is blind (run 45)
+        camera_hts_poke_tick();             // TEMPORARY HTS poke counter deltas while poked (run 62)
         if (t != INT_MIN && t < 11000) shared.cpu_hot = t >= 9000;   // the LED warning, nothing else
         if (t != INT_MIN && t >= 11000) {
             printf("radio: SoC at %d.%02d C: rebooting\n", t / 100, t % 100);

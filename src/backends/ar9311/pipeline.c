@@ -1,10 +1,13 @@
 // Linux owns sensor clocks, reset, CSI, ISP and capture buffers. The launcher
 // loads those drivers; this backend verifies the supported camera before use.
 #include "camera/pipeline.h"
+#include "camera/camlock.h"
 #include "camera/camlock_step.h"
+#include "camera/hts_poke.h"
 #include "backends/ar9311/camera.h"
 #include "camera/image.h"
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -21,6 +24,8 @@ static int binned544;   // bench variant: next 540p loads sensor binned 960x544 
 static int debug540_variant;  // TEMPORARY debug540 variant 0-5 (camera_debug540_set); 0 = normal
 static int debug540_pokes;    // TEMPORARY debug540 ratio/enable/outgeom presets, re-written at each 540p create (a driver reload resets the parameters)
 static int binning_filter_wanted;  // the Binning Filter toggle's state, for the debug540 BIN GATE variant
+static int hts_poke = HTS_POKE_NORMAL;  // TEMPORARY HTS poke (run 62): the HTS now, 2240 normal
+static void hts_poke_counters_snapshot(void);  // TEMPORARY HTS poke counter baseline
 static void debug540_write(const char *path, int value);       // TEMPORARY debug540
 static void camera_binning_filter_apply(int on);
 
@@ -216,6 +221,21 @@ int camera_pipeline_create(char sensor, short w, short h, char rate, int slices)
                    "%dx%d runs the normal path (width_lie off, binning_filter %d)\n",
                    debug540_variant, binned544, w, h, binning_filter_wanted);
     }
+    // TEMPORARY HTS poke: every create states it, as debug540
+    // does - a mode round-trip reloads the drivers and stream
+    // start rewrites the sensor timing (HTS 2240, VTS nominal),
+    // so the poke does not survive one. A same-mode create may
+    // not restart the stream, so this only resyncs the variable;
+    // the next poke's silicon readback catches any disagreement
+    // (and a row back to 2240 then really applies). The ground
+    // row is session-only and resets on our restart, not here:
+    // after a mode round-trip it may still claim a poked value
+    // the sensor no longer runs - move it to 2240, then step.
+    if (hts_poke != HTS_POKE_NORMAL)
+        printf("camera: hts poke %d reset to %d at pipeline create "
+               "(mode round-trip / stream restart restores normal timing)\n",
+               hts_poke, HTS_POKE_NORMAL);
+    hts_poke = HTS_POKE_NORMAL;
     capture_w = w; capture_h = h;
     // The sensor subdevice node can lag the driver reload (async
     // registration) and its name convention on the real unit found 0
@@ -389,6 +409,228 @@ void camera_debug540_set(int variant, int pokes) {
         debug540_write("/sys/module/ar_cvisp/parameters/width_lie", 0);
         camera_binning_filter_apply(binning_filter_wanted);
     }
+}
+
+// TEMPORARY HTS poke (KA_CMD_HTS_POKE, ground VIDEO > HTS Poke,
+// run 62; REMOVE with the stage-2 driver setting): HTS trim stage
+// 1. The SC231AI's line blanking shortened live, 2240 -> 1960 in
+// 40 steps (camera/hts_poke.h whitelist), readout falling ~0.29 ms
+// a step at the bottom row. Only HTS (0x320c/d) is written behind
+// the driver's back, over /dev/i2c-0 to the sensor at 0x30; the
+// VTS compensation goes through the writable-VBLANK path
+// (ar9311_sensor_set_vblank, driver group hold + readback), so the
+// V4L2 ctrl stays truthful and the exposure ceiling moves with the
+// frame length. HBLANK still reports 320 while poked - the known
+// stage-1 lie (camlock/LSQ phase maths, exposure readouts high by
+// the trim ratio): judge picture + span, not margin. Session-only
+// ground-side, never saved or resent; 2240 at every start and at
+// every pipeline create. Camera Lock OFF is enforced both ways
+// (here, and camlock_set refuses while poked). Bench only: do not
+// fly the poke.
+int camera_hts_poke(void) { return hts_poke; }
+
+// The four capture counters, for the floor signature: healthy is
+// ~+300/5 s each at 60 fps and drops +0; completions stalling or
+// drops climbing is the floor even if the picture looks clean.
+// They live in the capture overlay, so a missing/unreadable file
+// logs n/a and never fails the poke.
+static const char *const hts_counter_paths[4] = {
+    "/sys/kernel/debug/ar-vif/irq_events",
+    "/sys/kernel/debug/ar-isp/irq_events",
+    "/sys/kernel/debug/ar-cvisp/completions",
+    "/sys/kernel/debug/ar-cvisp/drops",
+};
+static unsigned long long hts_counters[4];
+static int hts_counters_ok[4];
+static int hts_tick_count;   // 500 ms adc ticks since the snapshot
+
+static int hts_counter_read(int i, unsigned long long *v) {
+    FILE *f = fopen(hts_counter_paths[i], "r");
+    if (!f) return -1;
+    const int ok = fscanf(f, "%llu", v) == 1;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+static void hts_poke_counters_snapshot(void) {
+    for (int i = 0; i < 4; i++)
+        hts_counters_ok[i] = hts_counter_read(i, &hts_counters[i]) == 0;
+    hts_tick_count = 0;
+}
+// The adc thread's 500 ms tick: while poked, counter deltas every
+// 5 s. Nothing here blocks the command path.
+void camera_hts_poke_tick(void) {
+    if (hts_poke == HTS_POKE_NORMAL) return;
+    if (++hts_tick_count < 10) return;
+    char d[4][24];
+    for (int i = 0; i < 4; i++) {
+        unsigned long long now;
+        if (hts_counters_ok[i] && hts_counter_read(i, &now) == 0)
+            snprintf(d[i], sizeof(d[i]), "+%llu", now - hts_counters[i]);
+        else
+            snprintf(d[i], sizeof(d[i]), "n/a");
+    }
+    printf("camera: hts poke %d counters/5s vif %s isp %s cvisp %s drops %s\n",
+           hts_poke, d[0], d[1], d[2], d[3]);
+    hts_poke_counters_snapshot();
+}
+
+// One sensor register (16-bit address, 8-bit value) over the open
+// I2C fd, the Lite sensor_read pattern. -1 on any short transfer.
+static int hts_reg_read(int fd, unsigned reg) {
+    unsigned char a[2] = { (unsigned char)(reg >> 8), (unsigned char)reg }, v = 0;
+    if (write(fd, a, 2) != 2 || read(fd, &v, 1) != 1) return -1;
+    return v;
+}
+static int hts_reg_write(int fd, unsigned reg, unsigned v) {
+    unsigned char a[3] = { (unsigned char)(reg >> 8), (unsigned char)reg,
+                           (unsigned char)v };
+    return write(fd, a, 3) == 3 ? 0 : -1;
+}
+static int hts_silicon_read(int fd) {
+    const int hi = hts_reg_read(fd, 0x320c), lo = hts_reg_read(fd, 0x320d);
+    return hi < 0 || lo < 0 ? -1 : (hi << 8) | lo;
+}
+// The HTS bytes in the order that never shortens the frame
+// (hts_poke.h), without group hold: the AE service owns 0x3812
+// for exposure writes and an interleaved release could split one.
+static int hts_bytes_write(int fd, int from, int to) {
+    if (hts_poke_lo_first(from, to))
+        return hts_reg_write(fd, 0x320d, (unsigned)to & 0xff) ||
+               hts_reg_write(fd, 0x320c, (unsigned)to >> 8);
+    return hts_reg_write(fd, 0x320c, (unsigned)to >> 8) ||
+           hts_reg_write(fd, 0x320d, (unsigned)to & 0xff);
+}
+// One ordered step, verified: stepping down the VBLANK goes first
+// (frame period only lengthens), stepping up / recovering the HTS
+// bytes first. State is the caller's to update on exact readback.
+static int hts_apply(int fd, int from, int to) {
+    if (to < from) {
+        if (ar9311_sensor_set_vblank(hts_poke_vblank(to))) return -1;
+        if (hts_bytes_write(fd, from, to)) return -1;
+    } else {
+        if (hts_bytes_write(fd, from, to)) return -1;
+        if (ar9311_sensor_set_vblank(hts_poke_vblank(to))) return -1;
+    }
+    if (hts_silicon_read(fd) != to) return -1;
+    if (camera_vblank_readback() != hts_poke_vblank(to)) return -1;
+    return 0;
+}
+
+void camera_hts_poke_set(int want) {
+    if (hts_poke_index(want) < 0) {
+        fprintf(stderr, "camera: hts poke %d refused: not a step "
+                        "(2240..1960 by 40, whitelist)\n", want);
+        return;
+    }
+    if (strcmp(camera_sensor_name(), "sc231ai")) {
+        fprintf(stderr, "camera: hts poke %d refused: sensor is %s, not sc231ai\n",
+                want, camera_sensor_name());
+        return;
+    }
+    if (capture_w != 1920 || capture_h != 1080) {
+        fprintf(stderr, "camera: hts poke %d refused: capture is %dx%d, "
+                        "stage 1 is 1080p60 only\n", want, capture_w, capture_h);
+        return;
+    }
+    if (camlock_active()) {
+        fprintf(stderr, "camera: hts poke %d refused: Camera Lock is on "
+                        "(turn it OFF first)\n", want);
+        return;
+    }
+    // /dev/i2c-0: CONFIG_I2C_CHARDEV=y in the p1-air fragment
+    // (run 62) makes the node deterministic; the modprobe is the
+    // fallback for an older kernel (i2c-dev is =m there and
+    // nothing loads it), attempted once a process.
+    int fd = open("/dev/i2c-0", O_RDWR | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+        static int modprobe_tried;
+        if (!modprobe_tried) {
+            modprobe_tried = 1;
+            printf("camera: hts poke: /dev/i2c-0 absent, trying modprobe i2c-dev\n");
+            if (system("modprobe i2c-dev") != 0)
+                fprintf(stderr, "camera: hts poke: modprobe i2c-dev failed\n");
+            fd = open("/dev/i2c-0", O_RDWR | O_CLOEXEC);
+        }
+    }
+    if (fd < 0) {
+        fprintf(stderr, "camera: hts poke %d refused: /dev/i2c-0 unopenable (%m)\n",
+                want);
+        return;
+    }
+    // The driver owns the sensor: I2C_SLAVE_FORCE, the -f equivalent.
+    if (ioctl(fd, 0x0706 /* I2C_SLAVE_FORCE */, 0x30) != 0) {
+        fprintf(stderr, "camera: hts poke %d refused: I2C_SLAVE_FORCE 0x30 (%m)\n",
+                want);
+        close(fd);
+        return;
+    }
+    const int id_hi = hts_reg_read(fd, 0x3107), id_lo = hts_reg_read(fd, 0x3108);
+    if (id_hi != 0xcb || id_lo != 0x6a) {
+        fprintf(stderr, "camera: hts poke %d refused: chip id %02x %02x, "
+                        "want cb 6a (not streaming, or not an SC231AI)\n",
+                want, id_hi & 0xff, id_lo & 0xff);
+        close(fd);
+        return;
+    }
+    const int silicon = hts_silicon_read(fd);
+    if (silicon < 0) {
+        fprintf(stderr, "camera: hts poke %d refused: HTS unreadable\n", want);
+        close(fd);
+        return;
+    }
+    if (silicon != hts_poke) {
+        // A stream restart already rolled the sensor back (or a
+        // same-mode create resynced only the variable): believe
+        // the silicon, apply from there if it is a step.
+        if (hts_poke_index(silicon) < 0) {
+            fprintf(stderr, "camera: hts poke %d refused: sensor HTS reads %d, "
+                            "not a step (state %d) - mode round-trip to recover\n",
+                    want, silicon, hts_poke);
+            close(fd);
+            return;
+        }
+        printf("camera: hts poke state resynced %d -> %d (sensor readback)\n",
+               hts_poke, silicon);
+        hts_poke = silicon;
+    }
+    if (want == hts_poke) {
+        printf("camera: hts poke already %d (reads %04x, vblank %d)\n",
+               want, silicon, camera_vblank_readback());
+        hts_poke_counters_snapshot();
+        close(fd);
+        return;
+    }
+    const int from = hts_poke;
+    if (hts_apply(fd, from, want) == 0) {
+        hts_poke = want;
+        printf("camera: hts poke %d -> %d (vts %d vblank %d, line %.2f us, "
+               "readout %.2f ms, reads %04x/%04x)\n",
+               from, want, hts_poke_vts(want), hts_poke_vblank(want),
+               hts_poke_line_us(want), hts_poke_readout_ms(want),
+               want, hts_poke_vts(want));
+        hts_poke_counters_snapshot();
+        close(fd);
+        return;
+    }
+    // Mid-sequence failure: roll back to the previous step (the
+    // reverse ordering rule) and say so loudly. The ordering means
+    // a VBLANK-only success leaves a slow-but-clean picture, never
+    // a fast/corrupt one.
+    fprintf(stderr, "camera: hts poke %d -> %d FAILED mid-sequence, "
+                    "rolling back to %d\n", from, want, from);
+    if (hts_apply(fd, want, from) == 0) {
+        hts_poke = from;
+        fprintf(stderr, "camera: hts poke rolled back to %d (reads %04x)\n",
+                from, hts_silicon_read(fd));
+    } else {
+        const int now = hts_silicon_read(fd);
+        if (hts_poke_index(now) >= 0) hts_poke = now;
+        fprintf(stderr, "camera: hts poke ROLLBACK FAILED, sensor HTS reads %d "
+                        "(state %d) - row to 2240, else mode round-trip, "
+                        "else power cycle\n", now, hts_poke);
+    }
+    hts_poke_counters_snapshot();
+    close(fd);
 }
 
 void camera_binning_filter_set(int on) {

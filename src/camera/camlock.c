@@ -272,6 +272,21 @@ static void *control_thread(void *arg) {
 
 void camlock_set(int enable, uint32_t period_q8, uint32_t anchor_low) {
     if (!camera_rate_settable()) return;
+    // HTS poke (run 62): while the sensor's line blanking is poked
+    // the phase maths run on a lying HBLANK, so the lock refuses to
+    // engage until VIDEO > HTS Poke is back at 2240 (the poke
+    // likewise refuses while the lock holds). The ground re-sends
+    // the grid every 2.5 s: log once per toggle, not per send.
+    static int hts_refused;
+    if (!enable) hts_refused = 0;
+    else if (camera_hts_poke() != 2240) {
+        if (!hts_refused) {
+            hts_refused = 1;
+            printf("camlock: refused, HTS poke at %d - set VIDEO > HTS Poke to 2240 first\n",
+                   camera_hts_poke());
+        }
+        return;
+    } else hts_refused = 0;
     pthread_mutex_lock(&mtx);
     heard_ms = mono_ms();
     const double p = period_q8 / 256.0;

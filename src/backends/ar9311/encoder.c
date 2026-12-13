@@ -152,6 +152,7 @@ static void enc_timing_reset(void)
 }
 static int early_frac_eff_running, early_floor_running;   // the marks' fraction + its floor (below)
 static int rdo_running, shape_running;   // run 61: what this channel runs (below)
+static int lf_off_running;               // run 62: loop filter off in this channel (below)
 static const char *early_variant_running = "1080p";       // 540 variant class, for the log
 static void enc_timing_submit(int k, uint64_t stamp_us, uint64_t submit_us)
 {
@@ -201,13 +202,14 @@ static void enc_timing_out(unsigned k, uint64_t stamp_us, uint64_t out_us, int p
     // timing window without its Early Strip value, variant and strip
     // count cannot calibrate anything (round9 section 5). Run 61
     // adds rdo/shape and the coded bytes: a window without its RDO
-    // state calibrates nothing either.
+    // state calibrates nothing either. Run 62 adds lf (1 = loop
+    // filter on/today, 0 = off) for the same reason.
     printf("video: strip encode submit->out ms mean %s min %s max %s (%u pictures, "
-           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d) "
+           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d lf %d) "
            "coded KB/strip mean %s max %s, picture mean %.1f max %.1f\n",
            mean_s, min_s, max_s, enc_pictures, width, height,
            early_variant_running, nstrips, early_frac_eff_running,
-           early_floor_running, rdo_running, shape_running,
+           early_floor_running, rdo_running, shape_running, !lf_off_running,
            kb_s, kbmax_s,
            enc_pictures ? bytes_all / 1024.0 / (double)enc_pictures : 0.0,
            enc_pic_bytes_max / 1024.0);
@@ -588,6 +590,27 @@ static int rdo_wanted(void) {
 // to bottom at 4 strips. Live through the per-strip bitrate
 // controls, no recreate. -1 while no command has come (env bench
 // override); shape_running is what the channel runs.
+// Loop Filter (VIDEO > Loop Filter, KA_CMD_LOOP_FILTER, run 62):
+// the standard V4L2 HEVC loop-filter mode. ON (the default) is
+// today byte-for-byte - the control is not even set, so the
+// driver's ENABLED default (disable_deblk 0, loop filter across
+// slices 1) stands. OFF sets DISABLED before STREAMON: the PPS
+// then carries deblocking_filter_disabled and no loop filter
+// across slices, so the ground decoder skips deblocking too.
+// SAO is already off in the shipped stream (wave5 never copies
+// sao_enable into the open params; the SPS bit is 0 in both
+// cells) and this does not touch it - do not "fix" that copy.
+// Sequence-init only (s_ctrl accepts any time, read at sequence
+// init), so a change recreates the channel. Fields are lf_off so
+// the experiment state is the true one; -1 while no command has
+// come (env bench override KA_LOOP_FILTER_OFF). lf_off_running
+// (above) is what the channel was created with, after the
+// strip-0-refusal fallback in encoder_create.
+static int lf_off_set = -1, lf_kernel = 1;
+static int lf_off_wanted(void) {
+    return (lf_off_set >= 0 ? lf_off_set
+                            : env_int("KA_LOOP_FILTER_OFF", 0)) != 0;
+}
 static int shape_set = -1;
 static int shape_profile(void) {
     return strip_shape_clamp(shape_set >= 0 ? shape_set
@@ -681,6 +704,19 @@ static int encoder_create(int k, const char *path, const struct v4l2_format *cf,
 		if (k) return create_fail("rdo skip on a strip");
 		perror("rdo skip (a kernel without fpvOS's Wave5 patch 0050), vendor rdo_skip 0");
 		rdo_kernel = rdo_running = 0;
+	}
+	// Loop Filter, only when OFF: ON sets nothing, so the default
+	// path is identical to before the toggle existed. Note the
+	// HEVC enum is inverted vs H.264's (DISABLED is 0, ENABLED
+	// 1) - the named constant, never a literal. Strip 0 refusing
+	// falls back to today for every strip; a later strip refusing
+	// after strip 0 accepted is a create_fail.
+	if (lf_off_running && set_control(s->fd,
+			V4L2_CID_MPEG_VIDEO_HEVC_LOOP_FILTER_MODE,
+			V4L2_MPEG_VIDEO_HEVC_LOOP_FILTER_MODE_DISABLED)) {
+		if (k) return create_fail("loop filter off on a strip");
+		perror("loop filter off refused, loop filter on (today)");
+		lf_kernel = lf_off_running = 0;
 	}
 	if (!k) ir_on = ir_wanted() && ir_kernel;
 	// The band sweeps the encoder's own CTU rows (a strip's in fewer
@@ -912,15 +948,17 @@ int venc_create(int kbps) {
 		early_floor_running = floor;
 		rdo_running = rdo_wanted() && rdo_kernel;
 		shape_running = shape_profile();
+		lf_off_running = lf_off_wanted() && lf_kernel;
 		// The settings record (run 38): one line per channel naming
 		// what a bench log's timing windows ran under.
 		printf("video: settings record: %dx%d@%d %s strips %d early requested %d "
 		       "effective %d floor %d per mille whole-row %d, %d kbps "
-		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d\n",
+		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d lf %d\n",
 		       width, height, src_fps, early_variant_running, nstrips,
 		       frac_req, frac, floor, nstrips == 1 ? early_row : 0, kbps,
 		       image_max_exposure_us, image_antiflicker_hz(),
-		       cfg_get("cam_3dnr_strength", 1), rdo_running, shape_running);
+		       cfg_get("cam_3dnr_strength", 1), rdo_running, shape_running,
+		       !lf_off_running);
 	}
 	if (request_buffers(capture_fd, CAPTURE, MMAP)) return -1;
 	for (unsigned int i = 0; i < BUFFERS; i++) {
@@ -956,15 +994,15 @@ int venc_create(int kbps) {
     enc_timing_reset();   // ditto: no submits or aggregates carried over
     enabled=1; warmup=8; progress=mono_us();
     if (nstrips == 1)
-        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d, capture stamps %u us late\n",
-               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,capture_lag_us);
+        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d lf %d, capture stamps %u us late\n",
+               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,!lf_off_running,capture_lag_us);
     else {
         char rows[64], shares[64]; int at=0, sh=0;
         for (int k=0;k<nstrips;k++) at+=snprintf(rows+at,sizeof(rows)-(size_t)at,"%s%u",k?"/":"",strip[k].h);
         for (int k=0;k<nstrips;k++) sh+=snprintf(shares+sh,sizeof(shares)-(size_t)sh,"%s%d",k?"/":"",strip_kbps(kbps,k));
-        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d strip kbps %s, capture stamps %u us late\n",
+        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d lf %d strip kbps %s, capture stamps %u us late\n",
                width,height,src_fps,kbps,nstrips,rows,strip_ov,
-               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,shares,capture_lag_us);
+               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,!lf_off_running,shares,capture_lag_us);
     }
     return 0;
 }
@@ -1399,6 +1437,26 @@ void video_set_rdo_skip(int on) {
         rdo_set = on;
         if (venc_running && on != runs) {
             printf("video: rdo skip %s (was %s) - channel recreated\n",
+                   on ? "on" : "off", runs ? "on" : "off");
+            __sync_synchronize();
+            venc_recreate = 1;
+        }
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
+/* Loop Filter, live from the ground (VIDEO > Loop Filter,
+ * KA_CMD_LOOP_FILTER). Sequence-init only, so a change to a
+ * running channel recreates it between pictures, as RDO Skip
+ * does; a change before the channel runs is just kept for the
+ * create. Runs on ground.c's rx_thread; publish under venc_mtx. */
+void video_set_loop_filter(int on) {
+    on = on ? 1 : 0;
+    pthread_mutex_lock(&venc_mtx);
+    {
+        const int runs = venc_running ? !lf_off_running : -1;
+        lf_off_set = !on;
+        if (venc_running && on != runs) {
+            printf("video: loop filter %s (was %s) - channel recreated\n",
                    on ? "on" : "off", runs ? "on" : "off");
             __sync_synchronize();
             venc_recreate = 1;

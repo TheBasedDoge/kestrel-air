@@ -247,6 +247,48 @@
                                // that takes it says stripshape=1 in
                                // its info. 0x55 is the next free
                                // command after RDO Skip's 0x54.
+#define KA_CMD_LOOP_FILTER 0x56 // u8 on (1) or off (0): VIDEO > Loop
+                               // Filter (run 62). 1 (the default) is
+                               // today exactly: the Wave5 HEVC
+                               // deblocking loop filter runs, the
+                               // control untouched. 0 sets the
+                               // standard V4L2 HEVC loop-filter
+                               // mode DISABLED at sequence init
+                               // (disable_deblk + no loop filter
+                               // across slices in the PPS, so the
+                               // ground decoder skips it too).
+                               // SAO is already off in the shipped
+                               // stream (the driver never copies
+                               // sao_enable into the open params)
+                               // and stays off in both cells.
+                               // Sequence-init only, so a change
+                               // recreates the encoder channel.
+                               // Starts on every start; only the
+                               // ground's saved setting turns it
+                               // off. An air unit that takes it
+                               // says loopfilter=1 in its info.
+                               // 0x56 is the next free command
+                               // after Strip Shape's 0x55.
+#define KA_CMD_HTS_POKE 0x57 // TEMPORARY bench (run 62, HTS trim
+                               // stage 1; remove with the stage-2
+                               // driver setting): u16 LE sensor
+                               // HTS, 2240 (default/normal) down to
+                               // 1960 in 40 steps, whitelist only.
+                               // VIDEO > HTS Poke shortens the
+                               // SC231AI's line blanking live over
+                               // I2C (0x320c/d) with VTS raised
+                               // through the writable-VBLANK path
+                               // to hold 60 fps; readout falls
+                               // ~0.29 ms a step at the bottom row.
+                               // Session-only ground-side, never
+                               // saved or resent; 2240 at every
+                               // air start. Camera Lock must be
+                               // OFF (refused both ways air-side),
+                               // 1080p60 sc231ai only. An air unit
+                               // that takes it says htspoke=1 in
+                               // its info (sc231ai only). 0x57 is
+                               // the next free command after Loop
+                               // Filter's 0x56.
 #define KA_CMD_BITRATE_SHARE 0x53 // u32 LE permille: VIDEO > Bitrate
                                // Share, the A/B test setting (run 44).
                                // 0 = CURRENT (the default: today's

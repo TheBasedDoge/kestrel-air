@@ -168,7 +168,11 @@ static void send_info(void) {
                             * Advertising genlock=1 unconditionally was
                             * the old lie: writes were refused, the loop
                             * latched off, and the ground froze its
-                            * panel trim for a loop that never ran. */
+                            * panel trim for a loop that never ran.
+                            * htspoke=1 (TEMPORARY, run 62) rides
+                            * the same sc231ai-only block: the poke
+                            * writes that sensor's registers, an
+                            * NT99235 has nothing at 0x30 to poke. */
                            "%s"
                            /* Ring Cap (KA_CMD_RING_CAP) is in the shared
                             * video path, both backends: always advertised.
@@ -194,6 +198,11 @@ static void send_info(void) {
                             * default; only the ground's saved
                             * setting moves them. */
                            "rdoskip=1\nstripshape=1\n"
+                           /* Loop Filter (run 62): only the AR9311
+                            * Wave5 encoder has it. Starts ON
+                            * (today exactly); only the ground's
+                            * saved setting turns it off. */
+                           "loopfilter=1\n"
 #endif
                            ,
                            KA_VERSION, os, radio, u.release, stock,
@@ -201,7 +210,7 @@ static void send_info(void) {
                            strstr(fw, "open8030") ? "open8030" : "stock",
 #ifdef KA_PLATFORM_AR9311
                            !strcmp(camera_sensor_name(), "sc231ai")
-                               ? "genlock=1\ntddphase=1\ncamlock=1\n" : "",
+                               ? "genlock=1\ntddphase=1\ncamlock=1\nhtspoke=1\n" : "",
 #else
                            "",
 #endif

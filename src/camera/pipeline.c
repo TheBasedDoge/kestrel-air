@@ -383,6 +383,10 @@ void camera_codec_clock_set(int mhz) { (void)mhz; }
 void camera_codec_clock_temp_check(int temp_x100) { (void)temp_x100; }
 void camera_binned544_set(int on) { (void)on; }
 void camera_debug540_set(int variant, int pokes) { (void)variant; (void)pokes; }
+// TEMPORARY HTS poke: the SC231AI's line blanking; these sensors have none.
+void camera_hts_poke_set(int hts) { (void)hts; }
+void camera_hts_poke_tick(void) { }
+int camera_hts_poke(void) { return 2240; }
 // Ours: no writable frame length on these sensors - no camera lock.
 int camera_rate_settable(void) { return 0; }
 int camera_set_frame_period_us(double period_us, int nominal_fps, int *vblank_out) {

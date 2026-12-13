@@ -32,6 +32,9 @@ void video_set_rdo_skip(int on);         // KA_CMD_RDO_SKIP: Wave5 rdo_skip (0: 
 // default; 1: skip RDO, fpvOS 0050); sequence-init only, a change recreates the channel
 void video_set_strip_shape(int profile); // KA_CMD_STRIP_SHAPE: per-strip bitrate profile
 // (0 CURRENT row-proportional, the default; 1 MILD, 2 STRONG, 4 strips only); live
+void video_set_loop_filter(int on);     // KA_CMD_LOOP_FILTER: HEVC deblocking loop filter
+// (1: on, today exactly, the default; 0: off, PPS disable_deblk); sequence-init
+// only, a change recreates the channel. SAO is already off either way.
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

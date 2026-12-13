@@ -247,7 +247,8 @@ void dispatch(const uint8_t *p, int len) {
     // would have shown itself.
     if ((id >= KA_CMD_MAX_KBPS && id <= KA_CMD_DEBUG540) ||
         id == KA_CMD_CODEC_CLOCK || id == KA_CMD_BITRATE_SHARE ||
-        id == KA_CMD_RDO_SKIP || id == KA_CMD_STRIP_SHAPE)
+        id == KA_CMD_RDO_SKIP || id == KA_CMD_STRIP_SHAPE ||
+        id == KA_CMD_LOOP_FILTER || id == KA_CMD_HTS_POKE)
         video_strips_kestrel_ground();
     switch (id) {
     case 0x01: if (len < 5) { puts("ground: argument missing"); break; }
@@ -369,6 +370,12 @@ void dispatch(const uint8_t *p, int len) {
     // Strip Shape (u8 profile 0 CURRENT / 1 MILD / 2 STRONG): live
     // per-strip bitrate shares at 4 strips. Starts CURRENT.
     case KA_CMD_STRIP_SHAPE: if (len >= 2) video_set_strip_shape(p[1]); break;
+    // Loop Filter (u8 on/off, 1 = today): sequence-init only, a
+    // change recreates the channel. Starts on (today exactly).
+    case KA_CMD_LOOP_FILTER: if (len >= 2) video_set_loop_filter(p[1] ? 1 : 0); break;
+    // TEMPORARY HTS poke (u16 LE HTS, whitelist air-side): session-
+    // only bench poke, 2240 normal. Never saved here either.
+    case KA_CMD_HTS_POKE: if (len >= 3) camera_hts_poke_set(p[1] | (p[2] << 8)); break;
     // Binned 544 (u8 on/off): bench variant at the next 540p selection.
     case KA_CMD_BINNED544: if (len >= 2) camera_binned544_set(p[1] ? 1 : 0); break;
     // TEMPORARY debug540 (u8 variant, u8 pokes).
