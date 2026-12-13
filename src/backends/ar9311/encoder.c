@@ -97,6 +97,7 @@ static void video_strips_lapse(void);    // a link where no ground asked for the
 static unsigned held[BUFFERS];           // bit k: strip k's encoder has the camera buffer
 static unsigned out_strip;               // the strip taken from its encoder next
 static uint64_t out_pts;                 // ...of this picture
+static uint64_t last_pic_pts;            // strip 0's pts, previous picture (run 70 stamp guard)
 static int enabled, warmup;
 static unsigned long submitted, received, returned;
 // Stall diagnosis (540p bench): capture buffers delivered by the
@@ -1246,7 +1247,21 @@ static int take_coded(uint8_t *dst,uint32_t room,vframe *out) {
     pic.key=(b.flags&V4L2_BUF_FLAG_KEYFRAME)?1:0;
     // Row 0's capture, as the stamps of the HiSilicon backend are: the
     // capture driver stamps its buffers when it hands them over.
+    // Stamp guard (run 70): nothing validated this stamp, so a
+    // driver returning zero/frozen timestamps after a rearm put
+    // pts 0 (or a constant) in every header indefinitely - ground
+    // LSQ starved on zero-cap and camlock fell back, silently.
+    // A bad stamp is a channel fault: remake it, loudly, with
+    // the values that prove which signature it was.
+    if(stamp_us<=capture_lag_us ||
+       (!out_strip && last_pic_pts && stamp_us-capture_lag_us<=last_pic_pts)) {
+        printf("video: capture stamp bad: stamp %llu us lag %u us last pts %llu strip %u - remaking channel\n",
+               (unsigned long long)stamp_us,capture_lag_us,
+               (unsigned long long)last_pic_pts,out_strip);
+        errno=EIO; return recover("capture stamp");
+    }
     pic.pts=stamp_us-capture_lag_us;
+    if(!out_strip) last_pic_pts=pic.pts;
     if(xioctl(s->fd,VIDIOC_QBUF,&b)) return recover("coded requeue");
     // A picture's strips in order, all of one capture: a strip of another
     // would show two moments on the ground's screen at once.
