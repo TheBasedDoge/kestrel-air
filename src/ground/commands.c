@@ -17,6 +17,7 @@
 #include "app/config.h"
 #include "app/state.h"
 #include "ground/ground.h"
+#include "ground/reserved.h"
 #include "camera/image.h"
 #include "camera/pipeline.h"
 #ifdef KA_PLATFORM_AR9311
@@ -26,9 +27,6 @@
 #include "common/crc.h"
 #include "kestrel_air.h"
 #include "radio/power_levels.h"
-#include "radio/genlock.h"
-#include "camera/camlock.h"
-#include "radio/n3.h"
 #include "radio/radio.h"
 #include "video/video.h"
 
@@ -42,6 +40,9 @@ static int iframe_req_cnt, iframe_reconnects = -1;
 // mode was refused at link-up ("init cfg invalid (-1)") and the camera stayed
 // on the mode saved here, whatever the goggle had chosen.
 static int res_ok(int w, int h, int fps) {
+    // 960x540 stays acceptable here only so an old ground's stored
+    // 540p INIT_CFG is scrubbed to 1080p60 below, not refused whole
+    // (run 97: 540p is deleted; it is never run or stored).
     int r = (w == 1920 && h == 1080) || (w == 1280 && h == 720) || (w == 960 && h == 540) ||
             (w == 2560 && h == 1440) || (w == 1536 && h == 864);
     int f = fps == 25 || fps == 30 || fps == 50 || fps == 60 || fps == 100 || fps == 120 || fps == 144;
@@ -70,13 +71,19 @@ static void *apply_thread(void *arg) {
     int w = w0, h = h0, f = s[0x15];
     app_ch0_remap(&w, &h, &f);
     const int fixed = platform_fixed_format();
-    int sw = fixed ? w : w0, sh = fixed ? h : h0, sf = fixed ? f : s[0x15];
+    // A stored 540p ask runs and is stored as the 1080p60 it remaps
+    // to, on either backend (run 97 scrub).
+    const int scrub540 = w0 == 960 && h0 == 540;
+    if (scrub540)
+        printf("ground: stored 960x540 scrubbed to %dx%d@%d (540p deleted)\n", w, h, f);
+    int sw = fixed || scrub540 ? w : w0, sh = fixed || scrub540 ? h : h0,
+        sf = fixed || scrub540 ? f : s[0x15];
     if (sw != cfg_get("ch0_width", 0) || sh != cfg_get("ch0_height", 0) || sf != cfg_get("ch0_fps", 0)) {
         video_send_stop();
         app_set_sensor_res(&w, &h, &f, cfg_get("angle", 0));
-        // The mode that runs, where the backend's are fixed: a 960x540@60
-        // that fell back to 1080p60 is stored and reported as 1080p60.
-        if (fixed) { sw = w; sh = h; sf = f; }
+        // The mode that runs, where the backend's are fixed, is
+        // stored and reported as such.
+        if (fixed || scrub540) { sw = w; sh = h; sf = f; }
     }
     cfg_set("ch0_width", sw);
     cfg_set("ch0_height", sh);
@@ -200,12 +207,14 @@ static void set_chn_res(int chn, int w, int h, int fps) {
         if (w > 1920) { w = 1920; h = 1080; fps = 60; }     // the CV2004 is 1080p at most
         int rw = w, rh = h, rf = fps;
         app_ch0_remap(&rw, &rh, &rf);
+        if (w == 960 && h == 540)
+            printf("ground: 960x540 ask scrubbed to %dx%d@%d (540p deleted)\n", rw, rh, rf);
         video_send_stop();
         app_set_sensor_res(&rw, &rh, &rf, cfg_get("angle", 0));
-        // The mode that runs, on a backend with fixed modes (apply_thread):
-        // stored after the restart, so a 960x540@60 that fell back to
-        // 1080p60 is stored and reported as 1080p60.
-        if (platform_fixed_format()) { w = rw; h = rh; fps = rf; }
+        // The mode that runs, on a backend with fixed modes
+        // (apply_thread), and a scrubbed 540p ask on either, is
+        // stored after the restart and reported as such.
+        if (platform_fixed_format() || (w == 960 && h == 540)) { w = rw; h = rh; fps = rf; }
         cfg_set("ch0_width", w);
         cfg_set("ch0_height", h);
         cfg_set("ch0_fps", fps);
@@ -245,15 +254,30 @@ void dispatch(const uint8_t *p, int len) {
     // A kestrel-gnd's own command (it sends one in every link-up's handshake):
     // the ground on this link may ask for strips again, later than a stock one
     // would have shown itself.
-    if ((id >= KA_CMD_MAX_KBPS && id <= KA_CMD_DEBUG540) ||
+    if ((id >= KA_CMD_MAX_KBPS && id <= 0x4f) ||
         id == KA_CMD_CODEC_CLOCK || id == KA_CMD_BITRATE_SHARE ||
-        id == KA_CMD_RDO_SKIP || id == KA_CMD_STRIP_SHAPE ||
-        id == KA_CMD_LOOP_FILTER || id == KA_CMD_HTS_POKE ||
-        id == KA_CMD_STRIP_GEOM || id == KA_CMD_SEARCH_PRUNE ||
-        id == KA_CMD_STRIP_OVERLAP || id == KA_CMD_CHROMA_QP ||
+        id == KA_CMD_HTS_POKE ||
         id == KA_CMD_QUEUE_REORDER || id == KA_CMD_PREDICT ||
-        id == KA_CMD_BYTE_CAP)
+        id == KA_CMD_BYTE_CAP || reserved_standard(id, p, len) >= 0)
         video_strips_kestrel_ground();
+    // Reserved pruned codes (ground/reserved.h): the standard value
+    // is accepted as a no-op, anything else refused loudly once a
+    // code. Nothing here actuates; the standard state already runs.
+    {
+        const int reserved = reserved_standard(id, p, len);
+        if (reserved >= 0) {
+            if (!reserved) {
+                static unsigned refused;   // one bit a code, 0x40..0x5f
+                const unsigned bit = 1u << (id - 0x40);
+                if (!(refused & bit)) {
+                    refused |= bit;
+                    printf("ground: reserved command 0x%02x nonstandard value refused "
+                           "(pruned run 97; standard state runs)\n", id);
+                }
+            }
+            return;
+        }
+    }
     switch (id) {
     case 0x01: if (len < 5) { puts("ground: argument missing"); break; }
                cfg_set("scenes", v); cfg_save(); image_set_scene(v); break;
@@ -346,10 +370,6 @@ void dispatch(const uint8_t *p, int len) {
     // (five bytes, s32 LE), and its second byte must never read as a mains
     // frequency here. A new ground's Anti-Flicker is always two bytes.
     case KA_CMD_ANTIFLICKER: if (len == 2) image_set_antiflicker(p[1]); break;
-    case KA_CMD_GENLOCK:  if (len >= 5) frameclock_genlock_set(v); break;
-    // N3: u8 on/off. The air reads only the first byte; a ground that sends
-    // the value as a u32 (its settings path) still lands 0/1 in it.
-    case KA_CMD_TDD_PHASE: if (len >= 2) frameclock_n3_enable(p[1] ? 1 : 0); break;
     case KA_CMD_EARLY_STRIP_FRAC: if (len >= 5) video_set_early_strip_frac(v); break;
     // Ring Cap, ms (0: off, today's bound). Live: the read thread takes it
     // at its next evaluation, and turning it off mid-pause resumes there.
@@ -360,41 +380,12 @@ void dispatch(const uint8_t *p, int len) {
     // The goggle's Link Profile for this unit's radio (u8; a ground that
     // sends it as a u32 still lands the index in the first byte).
     case KA_CMD_LINK_PROFILE: if (len >= 2) radio_set_link_profile(p[1]); break;
-    // Camera lock: u8 enable, u32 LE period_q8, u32 LE anchor_low.
     // Race Mode rung (u8 0/1/2, 0xff off), refreshed at 1 Hz.
     case KA_CMD_RACE: if (len >= 2) video_race_set(p[1]); break;
-    // Binning Filter (u8 on/off): the ISP gate bit, live. Starts off;
-    // only the ground's saved setting turns it on.
-    case KA_CMD_BINNING_FILTER: if (len >= 2) camera_binning_filter_set(p[1] ? 1 : 0); break;
     case KA_CMD_CODEC_CLOCK: if (len >= 3) camera_codec_clock_set(p[1] | (p[2] << 8)); break;
-    // RDO Skip (u8 on/off): sequence-init only, a change recreates
-    // the channel. Starts off (vendor); only the ground's saved
-    // setting turns it on.
-    case KA_CMD_RDO_SKIP: if (len >= 2) video_set_rdo_skip(p[1] ? 1 : 0); break;
-    // Strip Shape (u8 profile 0 CURRENT / 1 MILD / 2 STRONG): live
-    // per-strip bitrate shares at 4 strips. Starts CURRENT.
-    case KA_CMD_STRIP_SHAPE: if (len >= 2) video_set_strip_shape(p[1]); break;
-    // Loop Filter (u8 on/off, 1 = today): sequence-init only, a
-    // change recreates the channel. Starts on (today exactly).
-    case KA_CMD_LOOP_FILTER: if (len >= 2) video_set_loop_filter(p[1] ? 1 : 0); break;
     // TEMPORARY HTS poke (u16 LE HTS, whitelist air-side): session-
     // only bench poke, 2240 normal. Never saved here either.
     case KA_CMD_HTS_POKE: if (len >= 3) camera_hts_poke_set(p[1] | (p[2] << 8)); break;
-    // Strip Geom (u8 profile 0 CURRENT / 1 FRONT1 / 2 FRONT2):
-    // create-time geometry at 1080p 4 strips, a change recreates.
-    // Starts CURRENT.
-    case KA_CMD_STRIP_GEOM: if (len >= 2) video_set_strip_geom(p[1]); break;
-    // Search Prune (u8 profile 0 CURRENT / 1 MERGE1 / 2 TMVP0 /
-    // 3 BOTH): sequence-init controls, a change recreates. Starts
-    // CURRENT (vendor, controls untouched).
-    case KA_CMD_SEARCH_PRUNE: if (len >= 2) video_set_search_prune(p[1]); break;
-    // Strip Overlap (u8 profile 0: 16 rows today / 1: 8 rows):
-    // create-time geometry, a change recreates. Starts 16.
-    case KA_CMD_STRIP_OVERLAP: if (len >= 2) video_set_strip_overlap(p[1]); break;
-    // Chroma QP (u8 profile 0 CURRENT / 1 +6 / 2 +12):
-    // sequence-init PPS offsets, a change recreates. Starts
-    // CURRENT (untouched).
-    case KA_CMD_CHROMA_QP: if (len >= 2) video_set_chroma_qp(p[1]); break;
     // Queue Reorder (u8 profile 0 OFF / 1 SHADOW): log-only ring
     // snapshots, FIFO untouched. Starts OFF; above 1 clamps.
     case KA_CMD_QUEUE_REORDER: if (len >= 2) video_set_queue_reorder(p[1]); break;
@@ -405,13 +396,6 @@ void dispatch(const uint8_t *p, int len) {
     // scale grid, no bitrate scale applied. Starts OFF; above 1
     // clamps to SHADOW.
     case KA_CMD_BYTE_CAP: if (len >= 2) video_set_byte_cap(p[1]); break;
-    // Binned 544 (u8 on/off): bench variant at the next 540p selection.
-    case KA_CMD_BINNED544: if (len >= 2) camera_binned544_set(p[1] ? 1 : 0); break;
-    // TEMPORARY debug540 (u8 variant, u8 pokes).
-    case KA_CMD_DEBUG540: if (len >= 3) camera_debug540_set(p[1], p[2]); break;
-    case KA_CMD_CAM_LOCK:
-        if (len >= 10) camlock_set(p[1] ? 1 : 0, (uint32_t)u32at(p + 2), (uint32_t)u32at(p + 6));
-        break;
     // No flight logs on the air unit's flash any more, whatever the goggle's
     // Debug Info says (/tmp/air.log, in RAM, has the same output).
     case KA_CMD_LOGS:     break;

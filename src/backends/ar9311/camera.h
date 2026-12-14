@@ -11,7 +11,7 @@ int ar9311_camera_set(unsigned command, int value);
 // the exposure now (lines). 0 when read, -1 when not.
 int ar9311_sensor_timing(uint32_t *line_ps, uint32_t *rows, uint32_t *exposure_lines);
 // The sensor's vertical blanking now, in lines; -1 when never read. The
-// genlock actuator: one line is ~14.6 us of frame period at 1080p60.
+// HTS poke VTS compensation: one line is ~14.6 us of frame period at 1080p60.
 int ar9311_sensor_vblank(void);
 // Set the sensor's vertical blanking, in lines; 0 when set, -1 when not.
 // UNVERIFIED: whether the sc231ai driver takes this while streaming.

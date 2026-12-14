@@ -376,24 +376,13 @@ int camera_has_864p120(void) {
 // 720-row one would sit well above the centre.
 // Ours: 720p90 - these sensors run a 720p request at 100 fps (app_ch0_remap).
 int camera_has_720p90(void) { return 0; }
-// Ours: 540p60 - the P1's CVISP scaler output; these sensors have none.
-int camera_has_540p60(void) { return 0; }
-void camera_binning_filter_set(int on) { (void)on; }
 void camera_codec_clock_set(int mhz) { (void)mhz; }
 int camera_codec_clock_actual_mhz(void) { return 0; }
 void camera_codec_clock_temp_check(int temp_x100) { (void)temp_x100; }
-void camera_binned544_set(int on) { (void)on; }
-void camera_debug540_set(int variant, int pokes) { (void)variant; (void)pokes; }
 // TEMPORARY HTS poke: the SC231AI's line blanking; these sensors have none.
 void camera_hts_poke_set(int hts) { (void)hts; }
 void camera_hts_poke_tick(void) { }
 int camera_hts_poke(void) { return 2240; }
-// Ours: no writable frame length on these sensors - no camera lock.
-int camera_rate_settable(void) { return 0; }
-int camera_set_frame_period_us(double period_us, int nominal_fps, int *vblank_out) {
-    (void)period_us; (void)nominal_fps; (void)vblank_out;
-    return -1;
-}
 int camera_vblank_readback(void) { return -1; }
 
 int camera_has_864p144(void) {

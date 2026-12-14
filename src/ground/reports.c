@@ -161,18 +161,11 @@ static void send_info(void) {
         len = 1 + snprintf(m + 1, sizeof(m) - 1,
                            "app=kestrel-air\nver=%s\nos=%s\nradio=%s\nkernel=%s\nstock=%s\n"
                            "board=%d\nmodel=%s\nsensor=%s\nhw=0x%02x\nradiofw=%s\n"
-                           /* Camera lock / genlock / TDD Phase trim the
-                            * sensor's VBLANK: only the SC231AI's driver
-                            * has it writable (the NT99235's is
-                            * read-only), so only it advertises them.
-                            * Advertising genlock=1 unconditionally was
-                            * the old lie: writes were refused, the loop
-                            * latched off, and the ground froze its
-                            * panel trim for a loop that never ran.
-                            * htspoke=1 (TEMPORARY, run 62) rides
-                            * the same sc231ai-only block: the poke
-                            * writes that sensor's registers, an
-                            * NT99235 has nothing at 0x30 to poke. */
+                           /* HTS poke (TEMPORARY, run 62): only the
+                            * SC231AI has the registers to poke, so
+                            * only it advertises htspoke=1. The
+                            * pruned controls advertise nothing
+                            * (run 97; ground/reserved.h). */
                            "%s"
                            /* Ring Cap (KA_CMD_RING_CAP) is in the shared
                             * video path, both backends: always advertised.
@@ -194,47 +187,19 @@ static void send_info(void) {
 #ifdef KA_PLATFORM_AR9311
                            /* Early Strip: only the AR9311 build submits
                             * strips early, so only it advertises
-                            * earlyfrac=1. Binning Filter and the
-                            * bench Binned 544 likewise: only the
-                            * P1's ISP/sensor have them. */
-                           "earlyfrac=1\nbinningfilter=1\nbinned544=1\ndebug540=1\ncodecclock=1\n"
-                           /* RDO Skip / Strip Shape (run 61): only
-                            * the AR9311 Wave5 encoder has them.
-                            * Both start at the vendor/CURRENT
-                            * default; only the ground's saved
-                            * setting moves them. */
-                           "rdoskip=1\nstripshape=1\n"
-                           /* Loop Filter (run 62): only the AR9311
-                            * Wave5 encoder has it. Starts ON
-                            * (today exactly); only the ground's
-                            * saved setting turns it off. */
-                           "loopfilter=1\n"
-                           /* Strip Geom + Search Prune (run
-                            * 63): only the AR9311 Wave5
-                            * encoder has them. Both start
-                            * CURRENT (today exactly); only
-                            * the ground's saved settings move
-                            * them. */
-                           "stripgeom=1\nsearchprune=1\n"
-                           /* Strip Overlap + Chroma QP (run
-                            * 65): only the AR9311 Wave5
-                            * encoder has them. Both start
-                            * at today (16 rows / CURRENT);
-                            * only the ground's saved
-                            * settings move them. */
-                           "stripoverlap=1\nchromaqp=1\n"
-                           /* Queue Reorder shadow (run 66):
-                            * only the AR9311 backend sends
-                            * strips, so only it snapshots
-                            * strip composition. Starts OFF;
-                            * SHADOW is log-only, FIFO
+                            * earlyfrac=1. Codec Clock likewise: only
+                            * the P1's Wave5 clock is writable. */
+                           "earlyfrac=1\ncodecclock=1\n"
+                           /* Queue Reorder shadow (run 66): only
+                            * the AR9311 backend sends strips, so
+                            * only it snapshots strip composition.
+                            * Starts OFF; SHADOW is log-only, FIFO
                             * untouched. */
                            "qreorder=1\n"
-                           /* Byte Cap shadow (run 68): only
-                            * the AR9311 backend sends
-                            * strips, so only it snapshots
-                            * strip 0's queue state. Starts
-                            * OFF; SHADOW is log-only, no
+                           /* Byte Cap shadow (run 68): only the
+                            * AR9311 backend sends strips, so only
+                            * it snapshots strip 0's queue state.
+                            * Starts OFF; SHADOW is log-only, no
                             * bitrate scale applied. */
                            "bytecap=1\n"
 #endif
@@ -244,7 +209,7 @@ static void send_info(void) {
                            strstr(fw, "open8030") ? "open8030" : "stock",
 #ifdef KA_PLATFORM_AR9311
                            !strcmp(camera_sensor_name(), "sc231ai")
-                               ? "genlock=1\ntddphase=1\ncamlock=1\nhtspoke=1\n" : "",
+                               ? "htspoke=1\n" : "",
 #else
                            "",
 #endif
@@ -267,8 +232,8 @@ static void send_info(void) {
     // those (wb: kelvin presets, wb_lock: Lock current). strips=: where the
     // encoder has them, how many a picture is in now and the most.
     // modes=: the live view's requests it runs, where not the stock four
-    // and its 864p ones (the P1: 1080p60, and 720p90 and the scaler
-    // 960x540@60 where its drivers have them); a goggle's Video Mode
+    // and its 864p ones (the P1: 1080p60, and 720p90 where its driver
+    // has it); a goggle's Video Mode
     // offers only those. run=: new at each start, so the ground sends its settings again.
     const char *cam = image_settings(), *modes = platform_modes();
     static unsigned run;

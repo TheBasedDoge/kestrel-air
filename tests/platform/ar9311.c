@@ -8,8 +8,6 @@
 #include "camera/pipeline.h"
 static int has_720p90;   // fpvOS sc231ai's mode parameter, which the camera looks for
 int camera_has_720p90(void) { return has_720p90; }
-static int has_540p60;   // the capture driver having the CVISP scaler540 parameter
-int camera_has_540p60(void) { return has_540p60; }
 /* Its info's modes= names each mode it runs, each run as asked: a goggle
  * offers no other. */
 static void check_modes(void) {
@@ -43,23 +41,14 @@ int main(void) {
     w = 1280; h = 720; f = 120;
     platform_format(&w, &h, &f);
     assert(w == 1920 && h == 1080 && f == 60);   // without the driver's 720p modes
+    /* 540p is deleted (run 97): a stored ask scrubs to 1080p60 and
+     * is never offered in modes=. */
     w = 960; h = 540; f = 60;
-    platform_format(&w, &h, &f);
-    assert(w == 1920 && h == 1080 && f == 60);   // without the binned mode enumerated
-    /* The binned mode alone: offered, and run as asked. */
-    has_540p60 = 1;
-    check_modes();
-    assert(!strcmp(platform_modes(), "1920x1080@60,960x540@60"));
-    w = 960; h = 540; f = 60;
-    platform_format(&w, &h, &f);
-    assert(w == 960 && h == 540 && f == 60 && platform_sensor_fps(f) == 60);
-    /* 60 is its only rate: another ask runs the default, not a stretched 540p. */
-    w = 960; h = 540; f = 120;
     platform_format(&w, &h, &f);
     assert(w == 1920 && h == 1080 && f == 60);
     has_720p90 = 1;
     check_modes();
-    assert(!strcmp(platform_modes(), "1920x1080@60,1280x720@90,960x540@60"));
+    assert(!strcmp(platform_modes(), "1920x1080@60,1280x720@90"));
     /* 720p60 is a crop of the picture: 1080p60 shows all of it. */
     w = 1280; h = 720; f = 60;
     platform_format(&w, &h, &f);
@@ -71,9 +60,5 @@ int main(void) {
     w = 1920; h = 1080; f = 120;
     platform_format(&w, &h, &f);
     assert(w == 1920 && h == 1080 && f == 60);
-    /* A capture driver without the scaler offers no 540p. */
-    has_540p60 = 0;
-    check_modes();
-    assert(!strcmp(platform_modes(), "1920x1080@60,1280x720@90"));
     return 0;
 }

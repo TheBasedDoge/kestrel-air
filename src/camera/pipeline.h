@@ -19,29 +19,16 @@ int  camera_sensor_angle_tuning(void);        // the tuning bins' names carry th
 void camera_capture_size(int *w, int *h);
 int  camera_has_864p120(void);
 int  camera_has_720p90(void);                 // ours: 720p at 90 fps (the P1's SC231AI rows), not 100
-int  camera_has_540p60(void);                 // ours: 960x540 at 60 fps (the P1's SC231AI at 1080p60, CVISP scaler 2:1 out)
-void camera_binning_filter_set(int on);       // ours: the ISP binning_filter gate (KA_CMD_BINNING_FILTER); off at every start
 void camera_codec_clock_set(int mhz);
 int camera_codec_clock_actual_mhz(void);         // ours: Wave521C codec clock MHz (KA_CMD_CODEC_CLOCK); 0 = bootloader rate
 void camera_codec_clock_temp_check(int temp_x100); // temp log + 100 C revert while raised
-void camera_binned544_set(int on);            // ours: bench binned 960x544 at next 540p selection (KA_CMD_BINNED544); off = scaler
-void camera_debug540_set(int variant, int pokes); // TEMPORARY debug540 variant+pokes (KA_CMD_DEBUG540); 0 = normal
-void camera_hts_poke_set(int hts);   // TEMPORARY HTS poke (KA_CMD_HTS_POKE, run 62): 2240 normal .. 1960, whitelist; session-only, Camera Lock OFF
+void camera_hts_poke_set(int hts);   // TEMPORARY HTS poke (KA_CMD_HTS_POKE, run 62): 2240 normal .. 1960, whitelist; session-only
 void camera_hts_poke_tick(void);     // 500 ms adc tick: counter deltas while poked (hts_poke.h)
-int  camera_hts_poke(void);          // the HTS now (2240: normal); camera lock refuses while != 2240
+int  camera_hts_poke(void);          // the HTS now (2240: normal)
 int  camera_has_864p144(void);                // ours: and 864p144 (the OS02K10's 1536x864 window at 144 fps)
 int  camera_sensor_probe(void);               // ours: find the sensor before the first pipeline
 uint32_t camera_readout_us(void);             // ours: the sensor's readout of the picture's rows, us
-// Ours: camera lock's actuator (camera/camlock.c). rate_settable: this
-// sensor's frame length can be written while streaming (the P1's SC231AI
-// through fpvOS's writable-VBLANK driver; the NT99235 and the HiSilicon
-// sensors cannot). set_frame_period_us writes the VBLANK for a frame
-// period, clamped to [nominal/1.0135, nominal + 60 us] in lines and
-// read back by the driver; *vblank_out (where
-// given) is the VBLANK written. 0 when written, -1 when refused.
-int camera_rate_settable(void);
-int camera_set_frame_period_us(double period_us, int nominal_fps, int *vblank_out);
 // Ours (run 47): the sensor's VBLANK read fresh from its driver now, lines;
-// -1 where it cannot be read. Log-only proof for camera lock: the value
-// the lock last wrote is its intent, this is what the sensor reports.
+// -1 where it cannot be read. Log/proof for the HTS poke: the value last
+// written is its intent, this is what the sensor reports.
 int camera_vblank_readback(void);

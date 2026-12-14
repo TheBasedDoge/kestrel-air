@@ -12,7 +12,6 @@
 // With --imu the last slice of each picture carries, after the slice, the IMU
 // samples taken since the previous picture as suffix-SEI NAL units (imu.c).
 #include "video/video.h"
-#include "camera/camlock.h"
 #include "video/internal.h"
 #include "video/ring.h"
 #include "video/ringcap.h"
@@ -25,7 +24,6 @@
 #include "imu/imu.h"
 #include "app/state.h"
 #include "radio/frameclock.h"
-#include "radio/n3.h"
 #include "video/aptrack.h"
 #include "radio/radio.h"
 #include "kestrel_air.h"
@@ -60,7 +58,6 @@ int width = 1920, height = 1080, fps = 100, src_fps = 100;   // fps: encoded, sr
 pthread_mutex_t venc_mtx = PTHREAD_MUTEX_INITIALIZER;
 volatile int venc_running, venc_kbps, venc_fps;
 volatile int venc_recreate;      // ours: tune_poll asks the read loop for a new channel
-volatile int venc_fallback_540;  // ours: the scaler 540p faulted (encoder.c recover)
 int roi_cache[4] = { -1, -1, -1, -1 };
 volatile uint32_t left_frames;   // encoder backlog, as the drop thread sees it
 volatile int busy;               // bit1 local backlog, bit2 link down,
@@ -439,25 +436,6 @@ static void *read_thread(void *arg) {
         }
         if (!venc_running) {
             if (shared.stream_pause) { usleep(20000); continue; }
-#ifdef KA_PLATFORM_AR9311
-            // The scaler 960x540@60 faulted while streaming - no frames
-            // from it, or a second fault in a minute (encoder.c recover):
-            // fall back to 1080p60 once, here where its next channel
-            // would be made, instead of remaking the 540p channel until
-            // the fault count ends the process. Outside venc_mtx: the
-            // fallback reloads the camera drivers, and nothing in it
-            // takes the lock.
-            if (venc_fallback_540) {
-                venc_fallback_540 = 0;
-                // Unless the ground has already asked for another mode
-                // since the fault: that ask is the newer word.
-                if (width == 960 && height == 540) {
-                    app_fallback_1080("no frames, or repeated faults");
-                    roi_cache[0] = -1;
-                    continue;
-                }
-            }
-#endif
             ring_flush(1500);
             int tgt = radio_tgt_bitrate();
             tune_poll();       // ours: a corrected tune file counts at once
@@ -476,15 +454,6 @@ static void *read_thread(void *arg) {
             pthread_mutex_unlock(&venc_mtx);
             if (created) {
                 roi_update(1);
-#ifdef KA_PLATFORM_AR9311
-            } else if (width == 960 && height == 540) {
-                // The channel would not be made or started in the native
-                // 540p mode (capture dimensions, an encoder format, STREAMON):
-                // fall back to 1080p60 once - the next channel this loop
-                // makes is in it - rather than retrying 540p forever.
-                app_fallback_1080("encoder channel");
-                roi_cache[0] = -1;
-#endif
             } else {
                 usleep(100000);   // refused (a bad tune value?): not a busy loop
             }
@@ -565,12 +534,7 @@ static void *read_thread(void *arg) {
             memmove(payload, payload + stash_len, f.len);
         }
         stash_len = 0;
-        if (slice_idx == 0) {
-            seq++;
-            // Camera lock's phase sample: this picture's capture time.
-            // A no-op while no grid is held (the default).
-            camlock_capture(f.pts);
-        }
+        if (slice_idx == 0) seq++;
 
         // Ours: after the picture's last slice, the IMU samples as SEI NAL
         // units. plen is what goes on the radio; len stays the video's own.
@@ -624,7 +588,6 @@ static void *read_thread(void *arg) {
                 if (frameclock_frame(&period, &phase, &gen) == 0 &&
                     ap_at(t_got, &ap) == 0) {
                     tstat_phase(ap, period);
-                    frameclock_n3_note_phase(ap, period, gen);
                 }
             }
             h[KA_H_TAG] = KA_TAG;    // the version message is only sent in some states: say it here too

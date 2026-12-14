@@ -12,8 +12,7 @@
 // the driver's writable VBLANK (VTS - 1080), so only HTS itself is
 // written behind the driver's back and HBLANK keeps reporting 320
 // while poked - the known stage-1 lie: judge picture + span, not
-// margin, and Camera Lock (whose phase maths believe HBLANK) is
-// refused both ways while poked.
+// margin.
 //
 // The whitelist is the whole safety story: any value not in the
 // table is refused, never clamped - a corrupted or future-ground

@@ -26,27 +26,7 @@ int  video_low_delay_lines(void);        // for camera_set_low_delay_lines
 // most this backend encodes (1: none).
 void video_set_strips(int n);
 void video_set_early_strip_frac(int frac);   // KA_CMD_EARLY_STRIP_FRAC: the early-strip fraction,
-// per mille (0: off, else 400..950; a 540p floor may raise the
-// effective value, logged); a change takes effect at the next picture
-void video_set_rdo_skip(int on);         // KA_CMD_RDO_SKIP: Wave5 rdo_skip (0: vendor, the
-// default; 1: skip RDO, fpvOS 0050); sequence-init only, a change recreates the channel
-void video_set_strip_shape(int profile); // KA_CMD_STRIP_SHAPE: per-strip bitrate profile
-// (0 CURRENT row-proportional, the default; 1 MILD, 2 STRONG, 4 strips only); live
-void video_set_loop_filter(int on);     // KA_CMD_LOOP_FILTER: HEVC deblocking loop filter
-// (1: on, today exactly, the default; 0: off, PPS disable_deblk); sequence-init
-// only, a change recreates the channel. SAO is already off either way.
-void video_set_strip_geom(int profile); // KA_CMD_STRIP_GEOM: strip CTU-row split
-// (0 CURRENT 5/4/4/4, the default; 1 FRONT1 4/4/4/5, 2 FRONT2 3/4/5/5; 1080p
-// 4 strips only); create-time, a change recreates the channel
-void video_set_search_prune(int profile); // KA_CMD_SEARCH_PRUNE: encoder search
-// pruning stage 1 (0 CURRENT vendor, the default; 1 MERGE1, 2 TMVP0, 3 BOTH);
-// sequence-init only, a change recreates the channel
-void video_set_strip_overlap(int profile); // KA_CMD_STRIP_OVERLAP: rows coded
-// past each strip join (0: 16, today exactly, the default; 1: 8); create-time
-// geometry, a change recreates the channel
-void video_set_chroma_qp(int profile); // KA_CMD_CHROMA_QP: PPS chroma QP offset
-// (0 CURRENT untouched, the default; 1: +6, 2: +12, Cb and Cr alike);
-// sequence-init only, a change recreates the channel
+// per mille (0: off, else 400..950); a change takes effect at the next picture
 void video_set_queue_reorder(int profile); // KA_CMD_QUEUE_REORDER: cross-picture
 // queue reorder shadow (0 OFF, the default, today exactly; 1 SHADOW log-only,
 // FIFO untouched; above 1 clamps to SHADOW - no actuation in this build); live
@@ -61,8 +41,6 @@ void video_set_byte_cap(int profile); // KA_CMD_BYTE_CAP: queue-aware byte cap
 // grid at strip 0's ring-put, no bitrate scale applied; above 1 clamps to
 // SHADOW - no actuation in this build); live
 int  video_byte_cap(void);    // the profile now, for the 5 s shadow line
-int  video_strip_shape_profile(void); // Strip Shape profile now (shadow-line context)
-int  video_strip_geom_profile(void);  // Strip Geom profile now (shadow-line context)
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

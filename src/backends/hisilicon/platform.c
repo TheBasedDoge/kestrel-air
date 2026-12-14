@@ -30,6 +30,7 @@ void platform_record_init(void) {
 }
 
 void platform_format(int *w, int *h, int *fps) {
+    if (*w == 960 && *h == 540) { *w = 1920; *h = 1080; *fps = 60; return; }  // 540p deleted (run 97 scrub)
     if (*w == 1536 && *h == 864 && *fps >= 144 && camera_has_864p144()) {
         *fps = 144;
         return;

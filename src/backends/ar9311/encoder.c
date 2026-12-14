@@ -5,12 +5,7 @@
 #include "video/internal.h"
 #include "video/video.h"
 #include "video/slices.h"
-#include "video/early_floor.h"
-#include "video/strip_shape.h"
-#include "video/strip_geom.h"
-#include "video/search_prune.h"
-#include "video/strip_overlap.h"
-#include "video/chroma_qp.h"
+#include "video/early_frac.h"
 #include "camera/image.h"
 #include "camera/pipeline.h"
 #include "backends/ar9311/camera.h"
@@ -58,23 +53,10 @@ static int capture_running;
 // only at its end (0.9 ms + 6.3 us a row on the bench), slices or not. The
 // ground joins the strips again and shows a picture once all of them are in.
 #define STRIPS_MAX 4
-// The most strips the mode now runs: 4 in every mode, 540p included
-// (run 25; was 3 there). The 960x540 picture has 9 CTU rows, so 4
-// strips share 3/2/2/2 CTU rows - coded 0-208, 176-336, 304-464 and
-// 432-540 with the 16-row overlap, joins at 192/320/448. Geometry
-// checked against the scaler 540p path: capture 960x540 (the CVISP
-// dvp_scaler's 2:1 output from 1920x1080), enc_w 960, crop_x 0,
-// strip offsets y * c_stride, every strip height even, last strip
-// 108 rows coded as
-// 112 with the conformance crop to 108 - the same alignment path
-// 540p whole pictures already take (544 -> 540). The ground joiner
-// is generic to 4 (StripLayout kMax 4, visible > overlap sums).
-// Whether the Wave5 accepts a 108-row strip encode is bench-only:
-// a create failure in 540p falls back to 1080p60 loudly
-// (create_fail/venc_fallback_540), never a dead pipeline. The
-// ground's strips setting still decides what is asked: at 3 the
-// air runs 3, at 4 it now runs 4 in 540p too. 5 stays banned
-// everywhere (STRIPS_MAX 4; 5 at 1080p was black video).
+// The most strips a mode runs: 4 (5 stays banned everywhere;
+// 5 at 1080p was black video). Standard geometry at 4 strips
+// 1080p (run 97, fixed): CTU rows 5/4/4/4, joins 320/576/832,
+// coded 336/288/288/264, overlap 16, row-proportional bits.
 static int strips_max(void) { return STRIPS_MAX; }
 struct strip {
     int fd, output_running, encoder_running;
@@ -87,8 +69,8 @@ static int nstrips = 1;                  // encoders now: 1 (whole pictures), or
 // (fpvOS sc231ai), of which its centre 1280 are the picture. crop_x: the
 // luma bytes from a line's start (half that in chroma), a 64-byte multiple.
 static unsigned enc_w, crop_x;
-// Each strip codes strip_ov rows past each of its joins (KA_STRIP_OVERLAP: 16
-// by default, 0-32 in eights), which the ground cuts off again (header byte
+// Each strip codes strip_ov rows past each of its joins (16, fixed),
+// which the ground cuts off again (header byte
 // KA_H_STRIP_OV): no join is at the edge a strip was coded to, where nothing
 // is predicted from beyond and nothing deblocked across - the faint line two
 // strips made there. Stock hides its seam the same way (2 x 16 rows).
@@ -101,7 +83,7 @@ static uint64_t out_pts;                 // ...of this picture
 static uint64_t last_pic_pts;            // strip 0's pts, previous picture (run 70 stamp guard)
 static int enabled, warmup;
 static unsigned long submitted, received, returned;
-// Stall diagnosis (540p bench): capture buffers delivered by the
+// Stall diagnosis: capture buffers delivered by the
 // front end this channel, and when the last one came. The stall
 // timer alone cannot tell sensor/VI no-delivery from encoder
 // no-output; these counters can (stall_log below).
@@ -132,12 +114,9 @@ static uint64_t enc_sum_us[STRIPS_MAX], enc_max_us[STRIPS_MAX];
 // fast and catches the camera), so the floor calibration reads min.
 static uint64_t enc_min_us[STRIPS_MAX];
 static unsigned enc_pictures;    // whole pictures taken in this window
-// Coded bytes a strip in this window (run 61): the bits read for the
-// RDO Skip / Strip Shape A/Bs - at fixed kbps RC holds mean bytes and
-// pays in QP, so mean/max KB a strip and a picture are what show
-// whether shaping moved the shares and whether RDO Skip spikes
-// pictures into the 1.2x cut. Counted in take_coded() before slice
-// splitting, whole coded picture a strip.
+// Coded bytes a strip in this window: mean/max KB a strip and a
+// picture, counted in take_coded() before slice splitting, whole
+// coded picture a strip.
 static uint64_t enc_bytes[STRIPS_MAX], enc_bytes_max[STRIPS_MAX];
 static unsigned long enc_bytes_n[STRIPS_MAX];
 static uint64_t enc_pic_bytes, enc_pic_bytes_max;   // this picture so far; window max
@@ -156,12 +135,7 @@ static void enc_timing_reset(void)
     enc_pic_bytes = enc_pic_bytes_max = 0;
     enc_pictures = 0;
 }
-static int early_frac_eff_running, early_floor_running;   // the marks' fraction + its floor (below)
-static int rdo_running, shape_running;   // run 61: what this channel runs (below)
-static int lf_off_running;               // run 62: loop filter off in this channel (below)
-static int geom_running, prune_running;  // run 63: strip geometry / search prune (below)
-static int ov_running, chroma_running;   // run 65: overlap rows wanted / chroma QP profile (below)
-static const char *early_variant_running = "1080p";       // 540 variant class, for the log
+static int early_frac_eff_running;   // the marks' fraction (below)
 static void enc_timing_submit(int k, uint64_t stamp_us, uint64_t submit_us)
 {
     if (enc_ring_len[k] == ENC_TIMING_RING) {
@@ -207,24 +181,13 @@ static void enc_timing_out(unsigned k, uint64_t stamp_us, uint64_t out_us, int p
         bytes_all += enc_bytes[s];
     }
     // The settings this window ran under ride the line (run 38): a
-    // timing window without its Early Strip value, variant and strip
-    // count cannot calibrate anything (round9 section 5). Run 61
-    // adds rdo/shape and the coded bytes: a window without its RDO
-    // state calibrates nothing either. Run 62 adds lf (1 = loop
-    // filter on/today, 0 = off) for the same reason. Run 63 adds
-    // geom/prune likewise - a FRONT window's span grows by design
-    // and a prune window's saving is the whole question. Run 65
-    // adds ov (rows past each join; 16 today, 8 the experiment,
-    // env bench values as themselves) and chroma (profile) - an
-    // overlap window's rows and a chroma window's saving are the
-    // whole questions there.
+    // timing window without its Early Strip value and strip count
+    // cannot calibrate anything (round9 section 5).
     printf("video: strip encode submit->out ms mean %s min %s max %s (%u pictures, "
-           "%dx%d %s strips %d early %d per mille floor %d rdo %d shape %d lf %d geom %d prune %d ov %d chroma %d) "
+           "%dx%d strips %d early %d per mille) "
            "coded KB/strip mean %s max %s, picture mean %.1f max %.1f\n",
            mean_s, min_s, max_s, enc_pictures, width, height,
-           early_variant_running, nstrips, early_frac_eff_running,
-           early_floor_running, rdo_running, shape_running, !lf_off_running,
-           geom_running, prune_running, ov_running, chroma_running,
+           nstrips, early_frac_eff_running,
            kb_s, kbmax_s,
            enc_pictures ? bytes_all / 1024.0 / (double)enc_pictures : 0.0,
            enc_pic_bytes_max / 1024.0);
@@ -263,8 +226,7 @@ static uint32_t land_us;          // the stamp -> its frame's last row landed
 // Per-strip early submit (encode during readout, inside a strip): the
 // fraction of a strip's coded rows that must have landed before its
 // encoder is given the strip (KA_EARLY_STRIP_FRAC, per mille, default
-// 650, clamped 400..950, with a mode-dependent floor at 540p -
-// video/early_floor.h). The race: the camera writes Lc us a row, the
+// 650, clamped 400..950 - video/early_frac.h). The race: the camera writes Lc us a row, the
 // encoder reads Le us a row; the encoder must not pass the camera before
 // the strip's last row lands, which needs a gap at submit of at least
 // H*(1-Le/Lc) rows - 0.575*H at Lc=14.8, Le=6.3 us. 0.65 leaves the
@@ -308,71 +270,6 @@ static int early_landed(unsigned index, int k) {
     volatile uint8_t *p = early_at(index, k);
     for (int i = 0; i < 8; i++) if (p[i] != early_mark[i]) return 1;
     return 0;
-}
-
-// The 540p scaler discriminator, marked-buffer extent: is the main luma
-// plane really written 960x540, or does the scaler port feed only a
-// preview/stats path while the plane still lands 1920x1080 (the cheap
-// fail the stock disassembly named)? Sentinels go into each capture
-// buffer before it is queued - right of column 960 on sampled rows,
-// below row 540 (the allocation holds 1088 rows at the 2048 stride, so
-// both are inside it and outside the coded picture) - and are read back
-// when the buffer comes round again, its frame long landed (give_back
-// holds it until landed_at at depth 1; at depth 2 it arrives whole).
-// Confined to 960x540: every sentinel survives. Still writing the full
-// frame: the right and below samples are overwritten. Logged for the
-// first checks, on the first exceed, and every 300; counters ride the
-// same line. Luma only - the chroma planes are not mapped here.
-static const uint8_t extent_mark[8] = {0xa5, 0x5a, 0xa5, 0x5a, 0xc3, 0x3c, 0xc3, 0x3c};
-static int extent_on;                    // this channel is the scaler 540p
-static unsigned extent_armed[BUFFERS];   // sentinels written, not yet read back
-static unsigned long extent_checks, extent_right, extent_below;
-static const unsigned extent_right_rows[] = {0, 135, 270, 405, 539};
-static const unsigned extent_below_rows[] = {540, 544, 600, 1079};
-
-static int extent_survives(unsigned index, unsigned row, unsigned col) {
-    size_t off = (size_t)row * y_stride + col;
-    if (off + 8 > camera_y_size[index]) return -1;
-    volatile uint8_t *p = camera_y[index] + off;
-    for (int i = 0; i < 8; i++) if (p[i] != extent_mark[i]) return 0;
-    return 1;
-}
-static void extent_check(unsigned index) {
-    unsigned right = 0, below = 0, nright = 0, nbelow = 0;
-    for (unsigned i = 0; i < sizeof(extent_right_rows) / sizeof(*extent_right_rows); i++) {
-        int r = extent_survives(index, extent_right_rows[i], 960);
-        if (r >= 0) { nright++; right += !r; }
-    }
-    for (unsigned i = 0; i < sizeof(extent_below_rows) / sizeof(*extent_below_rows); i++)
-        for (unsigned col = 0; col <= 960; col += 960) {
-            int r = extent_survives(index, extent_below_rows[i], col);
-            if (r >= 0) { nbelow++; below += !r; }
-        }
-    extent_checks++;
-    extent_right += right > 0;
-    extent_below += below > 0;
-    if (extent_checks <= 5 || extent_checks % 300 == 0 ||
-        ((right || below) && extent_right + extent_below == 1))
-        printf("video: 540p extent check %lu: right of 960 cols %u/%u overwritten, "
-               "below 540 rows %u/%u (checks with exceed: right %lu below %lu) - %s\n",
-               extent_checks, right, nright, below, nbelow,
-               extent_right, extent_below,
-               right || below ? "main plane writes past 960x540: scaler port is not the main output"
-                              : "main plane confined to 960x540");
-}
-static void extent_arm(unsigned index) {
-    for (unsigned i = 0; i < sizeof(extent_right_rows) / sizeof(*extent_right_rows); i++) {
-        size_t off = (size_t)extent_right_rows[i] * y_stride + 960;
-        if (off + 8 <= camera_y_size[index])
-            for (int j = 0; j < 8; j++) camera_y[index][off + j] = extent_mark[j];
-    }
-    for (unsigned i = 0; i < sizeof(extent_below_rows) / sizeof(*extent_below_rows); i++)
-        for (unsigned col = 0; col <= 960; col += 960) {
-            size_t off = (size_t)extent_below_rows[i] * y_stride + col;
-            if (off + 8 <= camera_y_size[index])
-                for (int j = 0; j < 8; j++) camera_y[index][off + j] = extent_mark[j];
-        }
-    extent_armed[index] = 1;
 }
 
 // A coded picture handed out a slice at a time - each VCL NAL unit, the
@@ -432,20 +329,13 @@ static void cleanup(void)
     left_frames = 0;
 }
 
-// A channel that cannot be made or started is fatal - except in the
-// scaler 960x540@60, whose front end is unproven: there
-// the partial channel is torn down
-// and -1 returned, and the read loop falls back to 1080p60 once
-// (video/video.c, app_fallback_1080) instead of the process ending in a
-// mode the ground can ask for again. Every other mode exits as before.
-// Called with venc_mtx held, as the create/start that use the fds are.
+// A channel that cannot be made or started is fatal: the supervisor
+// restarts the process. Called with venc_mtx held, as the
+// create/start that use the fds are.
 static int create_fail(const char *what)
 {
 	perror(what);
-	if (height != 540) exit(EXIT_FAILURE);
-	fprintf(stderr, "video: 960x540 channel failed (%s)\n", what);
-	cleanup();
-	return -1;
+	exit(EXIT_FAILURE);
 }
 
 // A capture or encoder fault while streaming tears the channel down here and
@@ -453,14 +343,6 @@ static int create_fail(const char *what)
 // moment of video, not the process (the supervisor gives up after 5 short
 // runs). More than RECOVER_MAX in a minute is no passing fault: exit. Called
 // with venc_mtx held, as every user of the fds holds it.
-//
-// In the scaler 540p a fault before this channel has delivered a picture
-// (no frames from the front end: the stall in get_frame, buffers in error,
-// the controls never starting), or a second fault inside the minute, is
-// the mode not working rather than a passing fault: the read loop is told
-// to fall back to 1080p60 (venc_fallback_540) instead of remaking the 540p
-// channel until the count above ends the process in it. One fault after
-// pictures have flowed still just remakes the channel, as at 1080p.
 #define RECOVER_MAX 5
 static int recover(const char *what)
 {
@@ -469,21 +351,15 @@ static int recover(const char *what)
 	perror(what);
 	uint64_t now = mono_us();
 	if (!since || now - since > 60000000) { since = now; count = 0; }
-	if (++count > RECOVER_MAX && height != 540) {
+	if (++count > RECOVER_MAX) {
 		fprintf(stderr, "video: %d camera/encoder faults in a minute at %dx%d - "
 				"exiting for the supervisor\n", count, width, height);
 		exit(EXIT_FAILURE);
 	}
-	if (height == 540 && (!received || count > 1)) {
-		fprintf(stderr, "video: 960x540 fault (%s, %s, fault %d this minute) - "
-				"falling back to 1920x1080@60\n", what,
-			received ? "after pictures" : "no picture yet", count);
-		venc_fallback_540 = 1;
-	}
-	// Run 54: name the verdict the same way every time - remake,
-	// fall back, or exit - with the mode and whether pictures had
-	// flowed, so a stall log reads as one of the three recoveries
-	// without reconstructing it from the fault count.
+	// Run 54: name the verdict the same way every time - remake or
+	// exit - with the mode and whether pictures had flowed, so a
+	// stall log reads as one of the two recoveries without
+	// reconstructing it from the fault count.
 	printf("video: %s at %dx%d (%s) - a new encoder channel (fault %d this minute, "
 	       "exit past %d)\n", what, width, height,
 	       received ? "after pictures" : "no picture yet", count, RECOVER_MAX);
@@ -507,10 +383,6 @@ static struct v4l2_buffer buffer(unsigned int type, unsigned int memory,
 
 static int queue_camera(unsigned int index)
 {
-	if (extent_on && camera_y[index]) {
-		if (extent_armed[index]) extent_check(index);
-		extent_arm(index);
-	}
 	if (nmarks) {
 		for (int k = 0; k < nmarks; k++) {
 			volatile uint8_t *m = early_at(index, k);
@@ -576,8 +448,6 @@ static int control(int fd, unsigned int id, int value)
 #define V4L2_CID_WAVE5_INTRA_REFRESH_COLUMNS (V4L2_CID_CODEC_BASE | 0x1f00)
 // fpvOS Wave5 0041: the outer quarters' QP over the centre's (Focus Mode).
 #define V4L2_CID_WAVE5_SIDE_QP (V4L2_CID_CODEC_BASE | 0x1f01)
-// fpvOS Wave5 0050: sequence-init rdo_skip (VIDEO > RDO Skip).
-#define V4L2_CID_WAVE5_RDO_SKIP (V4L2_CID_CODEC_BASE | 0x1f02)
 int ar9311_side_qp;          // the encoder has it (known once one is made)
 static int side_qp_now = -1; // what the encoders have now, -1 not set
 static int ir_on, ir_kernel = 1, ir_columns = 1;
@@ -585,126 +455,27 @@ static int ir_period_used;   // run 48: sweep pictures, for the create log
 static int ir_wanted(void) { return env_int("KA_IR", 2) > 0; }
 
 
-// RDO Skip (VIDEO > RDO Skip, KA_CMD_RDO_SKIP, run 61): the Wave5
-// sequence-init rdo_skip open-param bit. OFF (the default) is the
-// vendor value and today's behaviour byte-for-byte - the control is
-// not even set. ON is upstream's default on this IP: RDO skipped,
-// encode cheaper, more bits at the same QP (RC raises QP to hold
-// size). lambda_scaling_enable stays vendor 0, one variable an A/B.
-// Sequence-init only, so a change recreates the channel, as an Early
-// Strip change does. -1 while no command has come, when the env
-// bench override applies. rdo_running (above) is what the channel
-// was created with, after the old-kernel fallback in encoder_create.
-static int rdo_set = -1, rdo_kernel = 1;
-static int rdo_wanted(void) {
-    return (rdo_set >= 0 ? rdo_set : env_int("KA_RDO_SKIP", 0)) != 0;
-}
-// Strip Shape (VIDEO > Strip Shape, KA_CMD_STRIP_SHAPE, run 61):
-// per-strip bitrate profile (video/strip_shape.h). CURRENT (the
-// default) is row-proportional exactly; MILD/STRONG move bits top
-// to bottom at 4 strips. Live through the per-strip bitrate
-// controls, no recreate. -1 while no command has come (env bench
-// override); shape_running is what the channel runs.
-// Loop Filter (VIDEO > Loop Filter, KA_CMD_LOOP_FILTER, run 62):
-// the standard V4L2 HEVC loop-filter mode. ON (the default) is
-// today byte-for-byte - the control is not even set, so the
-// driver's ENABLED default (disable_deblk 0, loop filter across
-// slices 1) stands. OFF sets DISABLED before STREAMON: the PPS
-// then carries deblocking_filter_disabled and no loop filter
-// across slices, so the ground decoder skips deblocking too.
-// SAO is already off in the shipped stream (wave5 never copies
-// sao_enable into the open params; the SPS bit is 0 in both
-// cells) and this does not touch it - do not "fix" that copy.
-// Sequence-init only (s_ctrl accepts any time, read at sequence
-// init), so a change recreates the channel. Fields are lf_off so
-// the experiment state is the true one; -1 while no command has
-// come (env bench override KA_LOOP_FILTER_OFF). lf_off_running
-// (above) is what the channel was created with, after the
-// strip-0-refusal fallback in encoder_create.
-static int lf_off_set = -1, lf_kernel = 1;
-static int lf_off_wanted(void) {
-    return (lf_off_set >= 0 ? lf_off_set
-                            : env_int("KA_LOOP_FILTER_OFF", 0)) != 0;
-}
-// Strip Geom (VIDEO > Strip Geom, KA_CMD_STRIP_GEOM, run 63): the
-// CTU-row split at 1080p 4 strips (video/strip_geom.h). CURRENT
-// (the default) is today's 5/4/4/4 computation bit-for-bit;
-// FRONT1 4/4/4/5 / FRONT2 3/4/5/5 front-load the strips the beam
-// reaches first. Create-time geometry, so a change recreates the
-// channel. -1 while no command has come (env bench override
-// KA_STRIP_GEOM); geom_running is what the channel runs. The
-// profile is kept across modes: at 720p/540p/2-3 strips the
-// geometry stays CURRENT whatever it says, and it applies again
-// on return to 1080p 4 strips.
-static int geom_set = -1;
-static int geom_profile(void) {
-    return strip_geom_clamp(geom_set >= 0 ? geom_set
-                                          : env_int("KA_STRIP_GEOM", 0));
-}
-// Search Prune stage 1 (VIDEO > Search Prune, KA_CMD_SEARCH_PRUNE,
-// run 63): merge candidates 2->1 and/or TMVP off, the standard
-// V4L2 HEVC controls (video/search_prune.h). CURRENT (the default)
-// sets neither - vendor byte-for-byte. Read at sequence init, so a
-// change recreates. -1 while no command has come (env bench
-// override KA_SEARCH_PRUNE); prune_running is what the channel
-// runs, after the strip-0-refusal fallback in encoder_create.
-static int prune_set = -1, prune_kernel = 1;
-static int prune_profile(void) {
-    return search_prune_clamp(prune_set >= 0 ? prune_set
-                                             : env_int("KA_SEARCH_PRUNE", 0));
-}
-// Strip Overlap (VIDEO > Strip Overlap, KA_CMD_STRIP_OVERLAP,
-// run 65): rows coded past each strip join (video/strip_overlap.h).
-// 16 (the default) is today exactly; 8 codes 48 fewer rows a
-// picture at 1080p 4 strips and moves the last strip too. The
-// overlap rides the packet header, so the ground joiner is
-// unchanged. Create-time geometry, so a change recreates. -1 while
-// no command has come, when the env bench override applies
-// (KA_STRIP_OVERLAP rows: 0/8/16/24/32 honoured, anything else 16 -
-// before run 65 an invalid value silently yielded 0, seam mode by
-// typo). ov_running (above) is the rows the channel was created
-// wanting, env bench values as themselves, so a menu 16 after an
-// env 0 still recreates; strip_ov is what the strips actually code
-// (0 for whole pictures).
-static int ov_set = -1;
-static int ov_wanted_rows(void) {
-    return ov_set >= 0 ? strip_overlap_rows(ov_set)
-                       : strip_overlap_env_rows(env_int("KA_STRIP_OVERLAP", 16));
-}
-// Chroma QP (VIDEO > Chroma QP, KA_CMD_CHROMA_QP, run 65): PPS
-// cb/cr QP offsets (video/chroma_qp.h). CURRENT (the default) sets
-// nothing - vendor byte-for-byte. Read at sequence init, so a
-// change recreates. -1 while no command has come (env bench
-// override KA_CHROMA_QP, a profile, so env and menu cells are the
-// same cells); chroma_running is what the channel runs, after the
-// strip-0-refusal fallback in encoder_create.
-static int chroma_set = -1, chroma_kernel = 1;
-static int chroma_profile(void) {
-    return chroma_qp_clamp(chroma_set >= 0 ? chroma_set
-                                           : env_int("KA_CHROMA_QP", 0));
-}
-static int shape_set = -1;
-static int shape_profile(void) {
-    return strip_shape_clamp(shape_set >= 0 ? shape_set
-                                            : env_int("KA_STRIP_SHAPE", 0));
-}
-// For the Queue Reorder shadow line's context (run 66): an opportunity
-// rate is not comparable across Shape/Geom cells without them.
-int video_strip_shape_profile(void) { return shape_profile(); }
-int video_strip_geom_profile(void) { return geom_profile(); }
-
-// A strip's share of the bitrate: its share of the rows coded (the overlaps
-// counted in each strip that codes them), shaped by the Strip Shape
-// profile at 4 strips (CURRENT: the row share exactly).
+// Vendor encoder defaults, fixed (run 97 prune): RDO on, loop
+// filter on (the driver's ENABLED default; SAO already off in the
+// shipped stream and untouched), vendor search, chroma QP offsets
+// untouched. None of those controls is set here, so the stream is
+// the vendor default byte-for-byte; the reserved wire codes that
+// once moved them accept only their standard values
+// (ground/reserved.h) and no env override revives them.
+//
+// A strip's share of the bitrate: row-proportional - its share of
+// the rows coded, the overlaps counted in each strip that codes
+// them, floored at 64 kbps.
 static int strip_kbps(int kbps, int k) {
-    unsigned rows[STRIPS_MAX];
-    for (int i = 0; i < nstrips; i++) rows[i] = strip[i].h;
-    return strip_shape_kbps(kbps, rows, nstrips, shape_profile(), k);
+    if (nstrips < 2) return kbps;
+    long coded = 0;
+    for (int i = 0; i < nstrips; i++) coded += strip[i].h;
+    int v = (int)((long)kbps * strip[k].h / (coded ? coded : 1));
+    return v < 64 ? 64 : v;
 }
 
 // One encoder: the whole picture (k 0 alone) or strip k, `kbps` its share.
-// -1 where it could not be made in the scaler 540p (create_fail has torn
-// the partial channel down); any other mode exits there.
+// A create failure exits in create_fail.
 static int encoder_create(int k, const char *path, const struct v4l2_format *cf, int kbps) {
 	struct strip *s = &strip[k];
 	const struct v4l2_pix_format_mplane *f = &cf->fmt.pix_mp;
@@ -736,10 +507,9 @@ static int encoder_create(int k, const char *path, const struct v4l2_format *cf,
 		.field = V4L2_FIELD_NONE, .num_planes = 1,
 	};
 	if (checked(s->fd, VIDIOC_S_FMT, &ef, "encoder HEVC S_FMT")) return -1;
-	// Wave5 coded frmsize step is 8: 960x540 comes back 960x544 (last
-	// strip 172 -> 176). Accept the aligned size and set the
-	// conformance window to the exact picture below; rejecting it
-	// made 540p60 deterministically unmakeable.
+	// Wave5 coded frmsize step is 8: a strip height that is not a
+	// multiple of 8 comes back aligned up. Accept the aligned size
+	// and set the conformance window to the exact picture below.
 	if (ef.fmt.pix_mp.width != (enc_w + 7) / 8 * 8 ||
 	    ef.fmt.pix_mp.height != (s->h + 7) / 8 * 8 ||
 	    ef.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_HEVC || ef.fmt.pix_mp.num_planes != 1) {
@@ -771,91 +541,6 @@ static int encoder_create(int k, const char *path, const struct v4l2_format *cf,
 		ar9311_side_qp = ioctl(s->fd, VIDIOC_QUERYCTRL, &q) == 0;
 	}
 	if (control(s->fd, V4L2_CID_MPEG_VIDEO_BITRATE, kbps * 1000)) return -1;
-	// RDO Skip, only when ON: OFF sets nothing, so the default path
-	// is identical to before the toggle existed. A kernel without
-	// fpvOS 0050 refuses on strip 0: vendor for every strip, said
-	// once. A later strip refusing after strip 0 accepted is a
-	// create_fail - inconsistent instances must not stream.
-	if (rdo_running && set_control(s->fd, V4L2_CID_WAVE5_RDO_SKIP, 1)) {
-		if (k) return create_fail("rdo skip on a strip");
-		perror("rdo skip (a kernel without fpvOS's Wave5 patch 0050), vendor rdo_skip 0");
-		rdo_kernel = rdo_running = 0;
-	}
-	// Loop Filter, only when OFF: ON sets nothing, so the default
-	// path is identical to before the toggle existed. Note the
-	// HEVC enum is inverted vs H.264's (DISABLED is 0, ENABLED
-	// 1) - the named constant, never a literal. Strip 0 refusing
-	// falls back to today for every strip; a later strip refusing
-	// after strip 0 accepted is a create_fail.
-	if (lf_off_running && set_control(s->fd,
-			V4L2_CID_MPEG_VIDEO_HEVC_LOOP_FILTER_MODE,
-			V4L2_MPEG_VIDEO_HEVC_LOOP_FILTER_MODE_DISABLED)) {
-		if (k) return create_fail("loop filter off on a strip");
-		perror("loop filter off refused, loop filter on (today)");
-		lf_kernel = lf_off_running = 0;
-	}
-	// Search Prune, only the cells the profile asks for: CURRENT
-	// sets nothing, so the default path is identical to before
-	// the toggle existed. TRAP: the merge control is named
-	// MAX_NUM_MERGE_MV_MINUS1, but the driver assigns the value
-	// straight to max_num_merge and registers range 1..2 default
-	// 2 - setting 1 means max_num_merge=1, which is the intent;
-	// do not "fix" it to 0 (refused, and 0 is outside the field
-	// the firmware accepts). The input copy in
-	// wave5_set_enc_openparam overwrites the vendor hardcode
-	// (tmvp 1, merge 2) with these, so they reach the firmware.
-	// Strip 0 refusing either falls back to vendor for every
-	// strip (the accepted half, if any, is put back to its
-	// vendor value first); a later strip refusing after strip 0
-	// accepted is a create_fail.
-	if (prune_running) {
-		int bad = 0;
-		if (search_prune_merge1(prune_running) &&
-		    set_control(s->fd,
-				V4L2_CID_MPEG_VIDEO_HEVC_MAX_NUM_MERGE_MV_MINUS1, 1))
-			bad = 1;
-		if (!bad && search_prune_tmvp0(prune_running) &&
-		    set_control(s->fd,
-				V4L2_CID_MPEG_VIDEO_HEVC_TMV_PREDICTION, 0))
-			bad = 1;
-		if (bad) {
-			if (k) return create_fail("search prune on a strip");
-			perror("search prune refused, vendor search (today)");
-			// Best effort: whichever half strip 0 accepted
-			// goes back to vendor, so no strip differs.
-			(void)set_control(s->fd,
-				V4L2_CID_MPEG_VIDEO_HEVC_MAX_NUM_MERGE_MV_MINUS1, 2);
-			(void)set_control(s->fd,
-				V4L2_CID_MPEG_VIDEO_HEVC_TMV_PREDICTION, 1);
-			prune_kernel = prune_running = 0;
-		}
-	}
-	// Chroma QP, only when the profile asks for an offset:
-	// CURRENT sets nothing, so the default path is identical to
-	// before the toggle existed. TRAP: the control is named
-	// H264_CHROMA_QP_INDEX_OFFSET, but on this driver the H.264
-	// name is a lie in our favour - s_ctrl writes both
-	// chroma_cb_qp_offset and chroma_cr_qp_offset (one value, both
-	// channels), the open-param copy is not std-gated, and
-	// sequence init packs them into the PPS_PARAM register bits
-	// the HEVC PPS carries as pps_cb/cr_qp_offset, written for
-	// HEVC and AVC alike. Do not "fix" it to a nonexistent HEVC
-	// CID. Whether the firmware honours the bits on the HEVC path
-	// is the bench's first gate (parse the PPS from a DVR capture;
-	// absent offset kills the item whatever the timings say).
-	// Strip 0 refusing falls back to CURRENT for every strip (the
-	// offset put back to 0 first, best effort); a later strip
-	// refusing after strip 0 accepted is a create_fail.
-	if (chroma_qp_offset(chroma_running) &&
-	    set_control(s->fd,
-			V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET,
-			chroma_qp_offset(chroma_running))) {
-		if (k) return create_fail("chroma qp on a strip");
-		perror("chroma qp refused, CURRENT chroma (today)");
-		(void)set_control(s->fd,
-			V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET, 0);
-		chroma_kernel = chroma_running = 0;
-	}
 	if (!k) ir_on = ir_wanted() && ir_kernel;
 	// The band sweeps the encoder's own CTU rows (a strip's in fewer
 	// pictures), or a strip's CTU columns.
@@ -938,23 +623,8 @@ int venc_create(int kbps) {
 	}
 	for (unsigned int j = 0; j < PLANES; j++) c_stride[j] = f->plane_fmt[j].bytesperline;
 	// The picture's columns: all of the capture's, or its centre
-	// `width` (the 720p rows). The scaler 540p capture is exactly
-	// the announced 960x540 - the CVISP dvp_scaler's 2:1 output
-	// from the sensor's 1920x1080 - coded full width, crop_x 0,
-	// full field of view. The bench binned variant captures
-	// 960x544 and the picture is its top 540 rows (encoder crop
-	// 544 -> 540; strips are computed on the picture height, so
-	// the bottom 4 rows are never read). A 540p capture neither
-	// 960x540 nor 960x544 is a mismatch, and the fallback's to
-	// answer.
-	const int binned544_cap = height == 540 && f->width == 960 && f->height == 544;
-	// TEMPORARY debug540 width-lie: capture declared 1920x544 (the
-	// sensor binned 960x544), picture its centre 960 columns, top
-	// 540 rows. Remove with the debug menu.
-	const int widthlie_cap = height == 540 && f->width == 1920 && f->height == 544;
-	if ((f->height != (unsigned)height && !binned544_cap && !widthlie_cap) ||
-	    f->width < (unsigned)width ||
-	    (height == 540 && f->width != 960 && !widthlie_cap) ||
+	// `width` (the 720p rows, captured 1920 wide).
+	if (f->height != (unsigned)height || f->width < (unsigned)width ||
 	    (unsigned)width % 16) {
 		fprintf(stderr, "video: capture is %ux%u, the picture %dx%d\n",
 			f->width, f->height, width, height);
@@ -965,52 +635,22 @@ int venc_create(int kbps) {
 	       f->num_planes, width, height);
 	enc_w = (unsigned)width;
 	crop_x = (f->width - enc_w) / 2 & ~63u;
-	extent_on = height == 540 && f->width == 960;
-	extent_checks = extent_right = extent_below = 0;
-	memset(extent_armed, 0, sizeof(extent_armed));
-	if (extent_on)
-		printf("video: 540p scaler capture %ux%u strides %u/%u/%u, coding full width (crop_x %u), extent check armed\n",
-		       f->width, f->height, c_stride[0], c_stride[1],
-		       c_stride[2], crop_x);
-	if (binned544_cap)
-		printf("video: 540p binned capture %ux%u strides %u/%u/%u, coding top 540 rows (crop 544->540, crop_x %u)\n",
-		       f->width, f->height, c_stride[0], c_stride[1],
-		       c_stride[2], crop_x);
-	if (widthlie_cap)
-		printf("video: 540p width-lie capture %ux%u strides %u/%u/%u, coding centre 960x540 (crop_x %u)\n",
-		       f->width, f->height, c_stride[0], c_stride[1],
-		       c_stride[2], crop_x);
-	// The strips: the picture's CTU rows (64) shared out, the top ones a row
-	// more where they do not divide - 5, 4, 4 and 4 rows at 1080p (the last
-	// 248 lines), 6, 6 and 5, or 9 and 8; 3, 3 and 3 at 540p's 3, 3, 2, 2
-	// and 2 at its 4 - each joined to the next on a CTU row and coded
-	// strip_ov rows past each of its joins: 0-336, 304-592, 560-848 and
-	// 816-1080 at 4, 0-208, 176-400 and 368-540 at 540p's 3,
-	// 0-208, 176-336, 304-464 and 432-540 at 540p's 4.
+	// The strips: the picture's CTU rows (64) shared out, the top ones
+	// a row more where they do not divide - 5, 4, 4 and 4 at 1080p
+	// 4 strips (joins 320/576/832), 6, 6 and 5, or 9 and 8 - each
+	// joined to the next on a CTU row and coded 16 rows past each of
+	// its joins: coded 336/288/288/264 at 1080p 4 strips. Fixed
+	// standard geometry (run 97); whole pictures code no overlap.
 	{
-		// Strips cover the picture, not the capture: identical
-		// except the binned 544 capture, whose bottom 4 rows the
-		// 540 picture crops away.
 		const unsigned rows = ((unsigned)height + 63) / 64;
 		nstrips = strips_wanted > 1 ? strips_wanted : 1;
 		if (nstrips > strips_max()) nstrips = strips_max();
 		if ((unsigned)nstrips > rows) nstrips = (int)rows;
-		// Strip Overlap (run 65): the menu profile if a command
-		// has come, else the validated env rows (invalid -> 16,
-		// never the old silent 0). Whole pictures code no overlap.
-		ov_running = ov_wanted_rows();
-		strip_ov = nstrips > 1 ? (unsigned)ov_running : 0;
+		strip_ov = nstrips > 1 ? 16 : 0;
 		unsigned y = 0;
 		for (int k = 0; k < nstrips; k++) {
-			// Strip Geom (run 63): FRONT1/FRONT2 replace the
-			// shared-out count at 1080p 4 strips only; 0 from
-			// the helper is today's computation, bit-for-bit.
-			// strip[k].y/h, the overlap, the early marks and
-			// the strip_kbps shares all follow from here.
-			const int gr = strip_geom_rows(geom_profile(), height,
-						       nstrips, k);
-			const unsigned r = gr ? (unsigned)gr
-				: rows / (unsigned)nstrips + ((unsigned)k < rows % (unsigned)nstrips);
+			const unsigned r = rows / (unsigned)nstrips +
+				((unsigned)k < rows % (unsigned)nstrips);
 			const unsigned end = k == nstrips - 1 ? (unsigned)height : y + r * 64;
 			strip[k].y = k ? y - strip_ov : 0;
 			strip[k].h = (k == nstrips - 1 ? end : end + strip_ov) - strip[k].y;
@@ -1021,12 +661,12 @@ int venc_create(int kbps) {
 		unsigned depth = 0;
 		FILE *d = fopen("/sys/module/ar_cvisp/parameters/depth", "r");
 		if (d) { if (fscanf(d, "%u", &depth) != 1) depth = 0; fclose(d); }
-		// Row 768 of 1080, as far down the picture at another height (512 of 720, 384 of 540).
+		// Row 768 of 1080, as far down the picture at another height (512 of 720).
 		early_row = depth == 1 ? env_int("KA_EARLY_ROW", height * 64 / 90) : 0;
 		if (early_row < 0 || early_row >= height) early_row = 0;
 		uint32_t line = 0, rows = 0, exp = 0;
 		if (early_row && ar9311_sensor_timing(&line, &rows, &exp)) early_row = 0;
-		land_us = (uint32_t)((uint64_t)line * rows / 1000000) + 200;   // 16.2 ms at 1080p60 and scaler 540p60 (sensor rows 1080 either way)
+		land_us = (uint32_t)((uint64_t)line * rows / 1000000) + 200;   // 16.2 ms at 1080p60
 		memset(landed_at, 0, sizeof(landed_at));
 		y_stride = f->plane_fmt[0].bytesperline;
 		// The marks: a whole picture goes at KA_EARLY_ROW, a strip once
@@ -1034,43 +674,7 @@ int venc_create(int kbps) {
 		// the camera - not to catch the camera before the strip ends
 		// (early_strip_frac, above). The mark is on the gap: the rows
 		// from the strip's first coded row to the mark.
-		// The mode-dependent Early Strip floor (run 38,
-		// video/early_floor.h): at 540p the coded rows land at a
-		// different rate per variant, so a fraction that is clean
-		// at 1080p tears strips there by design and confounds the
-		// variant bench. The requested value is kept; the marks
-		// run the effective one, and both are logged.
-		uint32_t srows = rows;
-		if (!srows) {
-			uint32_t l2 = 0, e2 = 0;
-			if (ar9311_sensor_timing(&l2, &srows, &e2)) srows = 0;
-		}
-		const int floor = early_floor_permille(height, (int)f->width,
-		                                       (int)f->height, srows);
-		const int frac_req = early_strip_frac();
-		const int frac = early_frac_effective(frac_req, floor);
-		early_variant_running =
-			height != 540 ? (height == 720 ? "720p" : "1080p") :
-			f->height == 544 ? (f->width == 960 ? "540-binned544" : "540-widthlie") :
-			f->width == 960 && f->height == 540 ?
-				(srows == 540 ? "540-rowbin" : "540-scaler") : "540-unknown";
-		if (nstrips == 1 && early_row) {
-			// Whole pictures take the same floor (run 41): the
-			// default mark at 64/90 of the height is under both
-			// 540p floors, so an unguarded whole-picture bench
-			// tears by design. Log-only at 1080p/720p (floor 0).
-			const int guarded = early_whole_row(height, early_row, floor);
-			if (guarded != early_row)
-				printf("video: WARNING whole-picture early row %d is under the %s floor %d per mille - "
-				       "mark runs row %d of %d\n",
-				       early_row, early_variant_running, floor, guarded, height);
-			early_row = guarded;
-		}
-		if (frac != frac_req)
-			printf("video: WARNING early strip %d per mille is under the %s floor %d - "
-			       "marks run %d per mille (a lower value tears strips in this mode; "
-			       "OFF or >= %d to silence)\n",
-			       frac_req, early_variant_running, floor, frac, floor);
+		const int frac = early_strip_frac();
 		nmarks = !early_row ? 0 : nstrips == 1 ? 1 : nstrips;
 		for (int k = 0; k < nmarks; k++) {
 			if (nstrips == 1) {
@@ -1082,36 +686,30 @@ int venc_create(int kbps) {
 			}
 		}
 		if (nstrips > 1 && early_row && frac) {
-			// us per coded row landing: the scaler's coded row
-			// takes two sensor rows, every other mode one.
-			const double lc = (line / 1000000.0) *
-				(floor == 900 && f->width == 960 && f->height == 540 ? 2.0 : 1.0);
+			const double lc = line / 1000000.0;   // us per coded row landing
 			printf("video: strips go to their encoders at %d.%d%% of each strip's rows "
 			       "(camera %.2f us/coded row; clean here implies encoder >= %.2f us/row, model 6.3)\n",
 			       frac / 10, frac % 10, lc, lc * (1000 - frac) / 1000.0);
 		}
 		/* What this channel runs: a live change compares against
 		 * the requested value, so re-sending it never recreates. */
-		early_frac_running = frac_req;
+		early_frac_running = frac;
 		early_frac_eff_running = frac;
-		early_floor_running = floor;
-		rdo_running = rdo_wanted() && rdo_kernel;
-		shape_running = shape_profile();
-		lf_off_running = lf_off_wanted() && lf_kernel;
-		geom_running = geom_profile();
-		prune_running = prune_kernel ? prune_profile() : 0;
-		chroma_running = chroma_kernel ? chroma_profile() : 0;
 		// The settings record (run 38): one line per channel naming
-		// what a bench log's timing windows ran under.
-		printf("video: settings record: %dx%d@%d %s strips %d early requested %d "
-		       "effective %d floor %d per mille whole-row %d codec-clock-air-actual %d MHz, %d kbps "
-		       "max-exp %u us antiflicker %d Hz 3dnr %d rdo %d shape %d lf %d geom %d prune %d ov %d chroma %d\n",
-		       width, height, src_fps, early_variant_running, nstrips,
-		       frac_req, frac, floor, nstrips == 1 ? early_row : 0, camera_codec_clock_actual_mhz(), kbps,
+		// what a bench log's timing windows ran under. Geometry and
+		// encoder state are the fixed standard (run 97): at 1080p
+		// 4 strips that is 5/4/4/4, joins 320/576/832, coded
+		// 336/288/288/264, overlap 16, row-proportional bits, vendor
+		// encoder defaults; the strip rows in the create line below
+		// are the running truth at any other strip count/mode.
+		printf("video: settings record: %dx%d@%d strips %d early %d per mille "
+		       "whole-row %d codec-clock-air-actual %d MHz, %d kbps "
+		       "max-exp %u us antiflicker %d Hz 3dnr %d overlap %u "
+		       "geometry=standard vendor-encoder\n",
+		       width, height, src_fps, nstrips, frac,
+		       nstrips == 1 ? early_row : 0, camera_codec_clock_actual_mhz(), kbps,
 		       image_max_exposure_us, image_antiflicker_hz(),
-		       cfg_get("cam_3dnr_strength", 1), rdo_running, shape_running,
-		       !lf_off_running, geom_running, prune_running, ov_running,
-		       chroma_running);
+		       cfg_get("cam_3dnr_strength", 1), strip_ov);
 	}
 	if (request_buffers(capture_fd, CAPTURE, MMAP)) return -1;
 	for (unsigned int i = 0; i < BUFFERS; i++) {
@@ -1147,23 +745,21 @@ int venc_create(int kbps) {
     enc_timing_reset();   // ditto: no submits or aggregates carried over
     enabled=1; warmup=8; progress=mono_us();
     if (nstrips == 1)
-        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), rdo %d lf %d prune %d chroma %d, capture stamps %u us late\n",
-               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,rdo_running,!lf_off_running,prune_running,chroma_running,capture_lag_us);
+        printf("video: AR9311 DMA-BUF encoder %dx%d@%d %dkbps, %d slices a picture, %s (sweep %d pictures, gop %d), capture stamps %u us late\n",
+               width,height,src_fps,kbps,slices>1?slices:1,ir_on?"intra refresh by CTU rows":"periodic keyframes",ir_period_used,ir_on?0:src_fps,capture_lag_us);
     else {
         char rows[64], shares[64]; int at=0, sh=0;
         for (int k=0;k<nstrips;k++) at+=snprintf(rows+at,sizeof(rows)-(size_t)at,"%s%u",k?"/":"",strip[k].h);
         for (int k=0;k<nstrips;k++) sh+=snprintf(shares+sh,sizeof(shares)-(size_t)sh,"%s%d",k?"/":"",strip_kbps(kbps,k));
-        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), rdo %d shape %d lf %d geom %d prune %d chroma %d strip kbps %s, capture stamps %u us late\n",
+        printf("video: AR9311 DMA-BUF encoders %dx%d@%d %dkbps in %d strips of %s rows (%u past each join), %s (sweep %d pictures, gop %d), strip kbps %s, capture stamps %u us late\n",
                width,height,src_fps,kbps,nstrips,rows,strip_ov,
-               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,rdo_running,shape_running,!lf_off_running,geom_running,prune_running,chroma_running,shares,capture_lag_us);
+               !ir_on?"periodic keyframes":ir_columns?"intra refresh by CTU columns":"intra refresh by CTU rows",ir_period_used,ir_on?0:src_fps,shares,capture_lag_us);
     }
     return 0;
 }
 int venc_start(void) {
     enum v4l2_buf_type ct=CAPTURE,ot=OUTPUT;
-    // A STREAMON the front end refuses in the scaler 540p is
-    // create_fail's: torn down, -1, and the read
-    // loop falls back. Other modes exit there, as before.
+    // A STREAMON the front end refuses is create_fail's: exit there.
     if (checked(capture_fd,VIDIOC_STREAMON,&ct,"camera STREAMON")) return -1;
     capture_running=1;
     for (int k=0;k<nstrips;k++) {
@@ -1251,7 +847,7 @@ static int take_coded(uint8_t *dst,uint32_t room,vframe *out) {
     // Stamp guard (run 70): nothing validated this stamp, so a
     // driver returning zero/frozen timestamps after a rearm put
     // pts 0 (or a constant) in every header indefinitely - ground
-    // LSQ starved on zero-cap and camlock fell back, silently.
+    // LSQ starved on zero-cap and the lock fell back, silently.
     // A bad stamp is a channel fault: remake it, loudly, with
     // the values that prove which signature it was.
     if(stamp_us<=capture_lag_us ||
@@ -1535,7 +1131,7 @@ void video_enable_idr(int on) {
 static volatile int strips_unasked, strips_kestrel;
 static volatile uint64_t strips_lapse_at;
 void video_set_strips(int n) {
-    // The mode's own most (4, 540p included): an ask above it is
+    // The mode's own most (4): an ask above it is
     // clamped to the info's M, not a channel to remake at every ask.
     n=n<2?1:n>strips_max()?strips_max():n;
     /*
@@ -1588,171 +1184,6 @@ void video_set_early_strip_frac(int frac) {
             __sync_synchronize();
             venc_recreate = 1;
         }
-    }
-    pthread_mutex_unlock(&venc_mtx);
-}
-/* RDO Skip, live from the ground (VIDEO > RDO Skip, KA_CMD_RDO_SKIP).
- * The bit is sequence-init only, so a change to a running channel
- * recreates it between pictures, as an Early Strip change does; a
- * change before the channel runs is just kept for the create. Runs
- * on ground.c's rx_thread; publish under venc_mtx. */
-void video_set_rdo_skip(int on) {
-    on = on ? 1 : 0;
-    pthread_mutex_lock(&venc_mtx);
-    {
-        const int runs = venc_running ? rdo_running : -1;
-        rdo_set = on;
-        if (venc_running && on != runs) {
-            printf("video: rdo skip %s (was %s) - channel recreated\n",
-                   on ? "on" : "off", runs ? "on" : "off");
-            __sync_synchronize();
-            venc_recreate = 1;
-        }
-    }
-    pthread_mutex_unlock(&venc_mtx);
-}
-/* Loop Filter, live from the ground (VIDEO > Loop Filter,
- * KA_CMD_LOOP_FILTER). Sequence-init only, so a change to a
- * running channel recreates it between pictures, as RDO Skip
- * does; a change before the channel runs is just kept for the
- * create. Runs on ground.c's rx_thread; publish under venc_mtx. */
-void video_set_loop_filter(int on) {
-    on = on ? 1 : 0;
-    pthread_mutex_lock(&venc_mtx);
-    {
-        const int runs = venc_running ? !lf_off_running : -1;
-        lf_off_set = !on;
-        if (venc_running && on != runs) {
-            printf("video: loop filter %s (was %s) - channel recreated\n",
-                   on ? "on" : "off", runs ? "on" : "off");
-            __sync_synchronize();
-            venc_recreate = 1;
-        }
-    }
-    pthread_mutex_unlock(&venc_mtx);
-}
-/* Strip Geom, live from the ground (VIDEO > Strip Geom,
- * KA_CMD_STRIP_GEOM). Geometry is create-time, so a change to a
- * running channel recreates it between pictures, as RDO Skip
- * does; a change before the channel runs is just kept for the
- * create. Recreated whatever the current mode: the profile is
- * kept across modes and applies at 1080p 4 strips, so the log
- * line must not promise a geometry this mode will not run.
- * Runs on ground.c's rx_thread; publish under venc_mtx. */
-void video_set_strip_geom(int profile) {
-    profile = strip_geom_clamp(profile);
-    pthread_mutex_lock(&venc_mtx);
-    {
-        const int runs = venc_running ? geom_running : -1;
-        geom_set = profile;
-        if (venc_running && profile != runs) {
-            printf("video: strip geom %d (%s, was %d) - channel recreated\n",
-                   profile,
-                   profile == 1 ? "FRONT1" : profile == 2 ? "FRONT2" : "CURRENT",
-                   runs);
-            __sync_synchronize();
-            venc_recreate = 1;
-        }
-    }
-    pthread_mutex_unlock(&venc_mtx);
-}
-/* Search Prune, live from the ground (VIDEO > Search Prune,
- * KA_CMD_SEARCH_PRUNE). Sequence-init only, so a change to a
- * running channel recreates it between pictures, as RDO Skip
- * does; a change before the channel runs is just kept for the
- * create. Runs on ground.c's rx_thread; publish under venc_mtx. */
-void video_set_search_prune(int profile) {
-    profile = search_prune_clamp(profile);
-    pthread_mutex_lock(&venc_mtx);
-    {
-        const int runs = venc_running ? prune_running : -1;
-        prune_set = profile;
-        if (venc_running && profile != runs) {
-            printf("video: search prune %d (%s, was %d) - channel recreated\n",
-                   profile,
-                   profile == 1 ? "MERGE1" : profile == 2 ? "TMVP0" :
-                   profile == 3 ? "BOTH" : "CURRENT",
-                   runs);
-            __sync_synchronize();
-            venc_recreate = 1;
-        }
-    }
-    pthread_mutex_unlock(&venc_mtx);
-}
-/* Strip Overlap, live from the ground (VIDEO > Strip Overlap,
- * KA_CMD_STRIP_OVERLAP). Geometry is create-time, so a change to a
- * running channel recreates it between pictures, as Strip Geom
- * does; a change before the channel runs is just kept for the
- * create. Compared in rows against ov_running, so a menu 16 after
- * an env-bench 0/24/32 recreates too, and re-sending the running
- * rows never does. Recreated whatever the current mode: whole
- * pictures code no overlap either way, but the log line must not
- * promise rows this mode will not run. Runs on ground.c's
- * rx_thread; publish under venc_mtx. */
-void video_set_strip_overlap(int profile) {
-    profile = strip_overlap_clamp(profile);
-    pthread_mutex_lock(&venc_mtx);
-    {
-        const int rows = strip_overlap_rows(profile);
-        const int runs = venc_running ? ov_running : -1;
-        ov_set = profile;
-        if (venc_running && rows != runs) {
-            printf("video: strip overlap %d rows (was %d) - channel recreated\n",
-                   rows, runs);
-            __sync_synchronize();
-            venc_recreate = 1;
-        }
-    }
-    pthread_mutex_unlock(&venc_mtx);
-}
-/* Chroma QP, live from the ground (VIDEO > Chroma QP,
- * KA_CMD_CHROMA_QP). Sequence-init only, so a change to a running
- * channel recreates it between pictures, as Search Prune does; a
- * change before the channel runs is just kept for the create.
- * Runs on ground.c's rx_thread; publish under venc_mtx. */
-void video_set_chroma_qp(int profile) {
-    profile = chroma_qp_clamp(profile);
-    pthread_mutex_lock(&venc_mtx);
-    {
-        const int runs = venc_running ? chroma_running : -1;
-        chroma_set = profile;
-        if (venc_running && profile != runs) {
-            printf("video: chroma qp %d (%s, was %d) - channel recreated\n",
-                   profile,
-                   profile == 1 ? "+6" : profile == 2 ? "+12" : "CURRENT",
-                   runs);
-            __sync_synchronize();
-            venc_recreate = 1;
-        }
-    }
-    pthread_mutex_unlock(&venc_mtx);
-}
-/* Strip Shape, live from the ground (VIDEO > Strip Shape,
- * KA_CMD_STRIP_SHAPE). Bitrate is already live: re-apply the
- * per-strip controls at the current total, no recreate, no
- * keyframe. Before the channel runs it is kept for the create
- * (strip_kbps reads shape_profile()). Under venc_mtx, as
- * set_venc_bitrate() is. */
-void video_set_strip_shape(int profile) {
-    profile = strip_shape_clamp(profile);
-    pthread_mutex_lock(&venc_mtx);
-    shape_set = profile;
-    if (venc_running && profile != shape_running) {
-        shape_running = profile;
-        int bad = 0;
-        char shares[64]; int sh = 0;
-        for (int k = 0; k < nstrips; k++) {
-            const int share = strip_kbps(venc_kbps, k);
-            sh += snprintf(shares + sh, sizeof(shares) - (size_t)sh,
-                           "%s%d", k ? "/" : "", share);
-            if (!bad && set_control(strip[k].fd, V4L2_CID_MPEG_VIDEO_BITRATE,
-                                    share * 1000))
-                bad = 1;
-        }
-        printf("video: strip shape %d (%s), strip kbps %s of %d\n", profile,
-               profile == 1 ? "MILD" : profile == 2 ? "STRONG" : "CURRENT",
-               shares, venc_kbps);
-        if (bad) recover("encoder bitrate (strip shape)");
     }
     pthread_mutex_unlock(&venc_mtx);
 }

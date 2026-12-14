@@ -7,7 +7,6 @@
 #include "app/app.h"
 #include "video/video.h"
 #include "camera/image.h"
-#include "camera/camlock.h"
 #include "imu/imu.h"
 #include "ground/ground.h"
 #include "unit/board.h"
@@ -97,8 +96,7 @@ static int camera_up(int w, int h, int f, int sf, int angle) {
 // again at the new output size and rate, with the sensor turned for angle.
 // The encoder has to be stopped first (video_send_stop).
 //
-// One restart at a time: the ground's threads ask for a mode here, and so
-// does the video read loop when the scaler 540p falls back (below) - two
+// One restart at a time: the ground's threads ask for a mode here - two
 // driver reloads at once would leave the sensor in neither mode.
 static pthread_mutex_t res_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int pipeline_up(int w, int h, int sf, int angle) {
@@ -114,90 +112,15 @@ int app_set_sensor_res(int *w, int *h, int *fps, int angle) {
     printf("app: new output %dx%d@%d, angle %d\n", *w, *h, *fps, angle);
     int sf = platform_sensor_fps(*fps);
     if (pipeline_up(*w, *h, sf, angle)) {
-#ifdef KA_PLATFORM_AR9311
-        // The scaler 960x540@60 is the one mode whose front end is
-        // unproven at 540 rows: a pipeline that cannot
-        // be made in it - an old driver refusing the reload, a node that
-        // never comes back - is not fatal. Back to 1080p60, in w/h/fps
-        // too, so the caller stores and the goggle is told the mode that
-        // runs, not the one that was asked for.
-        if (*w == 960 && *h == 540) {
-            fprintf(stderr, "app: 960x540@60 pipeline failed - falling back to 1920x1080@60\n");
-            *w = 1920; *h = 1080; *fps = 60; sf = platform_sensor_fps(60);
-            if (!pipeline_up(*w, *h, sf, angle)) goto up;
-            fprintf(stderr, "app: the 1920x1080@60 fallback pipeline failed too\n");
-            // The format the read loop retries as, and the stored mode:
-            // 1080p60, whatever state the drivers were left in.
-            video_set_format(*w, *h, *fps, sf);
-            pthread_mutex_unlock(&res_mtx);
-            return -1;
-        }
-#endif
         fprintf(stderr, "app: camera pipeline restart failed\n");
         pthread_mutex_unlock(&res_mtx);
         return -1;
     }
-#ifdef KA_PLATFORM_AR9311
-up:
-#endif
     video_set_format(*w, *h, *fps, sf);
-    camlock_nominal_fps(sf);   // the new pipeline runs its mode's rate
     image_restart(sf, angle);
     puts("app: new output size, done");
     pthread_mutex_unlock(&res_mtx);
     return 0;
-}
-
-// The scaler 540p mode failed where the pipeline could not see it: the encoder
-// channel would not be made in it, or no frames came from it (the read
-// loop's word, video/video.c). The same fallback as above, from wherever
-// the failure was found: 1080p60 running, stored, and sent to the ground
-// again so its menu shows the mode that runs. The encoder is already down
-// (its cleanup, or never made); the read loop makes the next channel in
-// the format this leaves behind.
-int app_fallback_1080(const char *why) {
-    fprintf(stderr, "app: 960x540@60 failed (%s) - falling back to 1920x1080@60\n", why);
-    int w = 1920, h = 1080, f = 60;
-    int r = app_set_sensor_res(&w, &h, &f, cfg_get("angle", 0));
-    cfg_set("ch0_width", w);
-    cfg_set("ch0_height", h);
-    cfg_set("ch0_fps", f);
-    cfg_save();
-    shared.cam_flag = 1;
-    return r;
-}
-
-// One camera bring-up at boot or on the retry below. Ours with the scaler 540p
-// mode: a 960x540@60 that cannot be made falls back to 1080p60 here, once,
-// stored - and w/h/f/sf say 1080p60 from then on, so the 30 s retry tries
-// 1080p60 alone and never re-asks for the 540p the fallback just gave up
-// on (a driver reload every 30 s, and a mode the stored config no longer
-// names if it ever came up). The fallback's pipeline is already up when
-// it succeeds; what camera_up would have done after its own is finished
-// here. Ground and video are not started yet on either path, so nothing
-// else can ask for a mode while this runs.
-static int camera_try(int *w, int *h, int *f, int *sf, int angle, const char *why) {
-    if (!camera_up(*w, *h, *f, *sf, angle)) return 0;
-#ifdef KA_PLATFORM_AR9311
-    if (*w == 960 && *h == 540) {
-        int r = app_fallback_1080(why);
-        *w = 1920; *h = 1080; *f = 60; *sf = platform_sensor_fps(60);
-        if (r) return -1;
-        sensor_devinfo();
-        video_set_format(*w, *h, *f, *sf);
-        if (image_start(*sf, angle)) {
-            camera_pipeline_destroy();
-            camera_system_deinit();
-            return -1;
-        }
-        image_apply_all();
-        platform_record_init();
-        return 0;
-    }
-#else
-    (void)why;
-#endif
-    return -1;
 }
 
 int app_run(volatile sig_atomic_t *keep_running) {
@@ -211,6 +134,23 @@ int app_run(volatile sig_atomic_t *keep_running) {
     }
     board_leds_boot();
     if (cfg_load() == -1) printf("app: no %s, wrote the defaults\n", CFG_PATH);
+    // Settings scrub (run 97): a stored 960x540 mode is deleted
+    // state - rewrite it to 1080p60 loudly, before anything reads
+    // it, so a rollback build never re-runs 540p from this file.
+    if (cfg_get("ch0_width", 0) == 960 && cfg_get("ch0_height", 0) == 540) {
+        printf("app: stored ch0 960x540 scrubbed to 1920x1080@60 (540p deleted)\n");
+        cfg_set("ch0_width", 1920);
+        cfg_set("ch0_height", 1080);
+        cfg_set("ch0_fps", 60);
+        cfg_save();
+    }
+    if (cfg_get("ch1_width", 0) == 960 && cfg_get("ch1_height", 0) == 540) {
+        printf("app: stored ch1 960x540 scrubbed to 1920x1080@60 (540p deleted)\n");
+        cfg_set("ch1_width", 1920);
+        cfg_set("ch1_height", 1080);
+        cfg_set("ch1_fps", 60);
+        cfg_save();
+    }
     platform_sensor_boot();
     // Ours: the sensor before the first pipeline, so that a stored 864p120 is
     // run the way this sensor runs it (the pipeline fails on an unknown one).
@@ -228,12 +168,11 @@ int app_run(volatile sig_atomic_t *keep_running) {
     // fail, so the unit pairs and shows what is wrong whatever comes next.
     board_start();
 
-    int camera = camera_try(&w, &h, &f, &sf, angle, "camera at boot") == 0;
+    int camera = camera_up(w, h, f, sf, angle) == 0;
     // Boot/link-up timing (run 45, log only): the air log carries no
     // timestamps, so the camera and radio chunks are said in ms.
     printf("app: boot: camera %s +%llums since app start\n", camera ? "up" : "failed",
            (unsigned long long)(mono_ms() - boot_start_ms));
-    camlock_nominal_fps(sf);   // the mode running now, for camera lock
     if (!camera) {
         atomic_store(&shared.camera_failed, 1);
         fprintf(stderr, "app: camera failed: no video; the radio and the pair key still run, the camera tried again every %d s\n",
@@ -284,7 +223,7 @@ int app_run(volatile sig_atomic_t *keep_running) {
         // Run 54: a failing retry was silent between pipeline lines,
         // so a camera that never comes back read as a unit doing
         // nothing. Count them; the 30 s cadence is unchanged.
-        if (camera_try(&w, &h, &f, &sf, angle, "camera retry")) {
+        if (camera_up(w, h, f, sf, angle)) {
             fprintf(stderr, "app: camera retry %d failed - again in %d s "
                             "(radio and pair key still run)\n",
                     ++camera_retries, CAMERA_RETRY_S);

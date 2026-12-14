@@ -535,11 +535,11 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                        "opp p50 %.2f p95 %.2f p99 %.2f max %.2f ms, prev-bottom queued B p95 %.0f "
                        "inflight-only %u, chip-over pics %u opp>=1ms&chip-ok %u, strip1 opp>=1ms %u, "
                        "trunc %u, strip0 queue p95 %.2f realised-bound p95 %.2f ms (n=%d), "
-                       "shape %d geom %d cap %d tgt %d kbps mcs %d predict %d\n",
+                       "cap %d tgt %d kbps mcs %d predict %d\n",
                        ts.qr_pics, ts.qr_ge[0], ts.qr_ge[1], ts.qr_ge[2], ts.qr_ge[3], ts.qr_ge[4],
                        o50, o95, o99, omax, qb95, ts.qr_inflight_only, ts.qr_chip_over,
                        ts.qr_ge1_chipok, ts.qr_strip1_ge1, ts.qr_trunc, q95, r95, ts.nqrq,
-                       video_strip_shape_profile(), video_strip_geom_profile(), cap,
+                       cap,
                        radio_tgt_bitrate(), radio_mcs(), video_predict());
                 ts.nqr = ts.nqrq = 0;
                 ts.qr_pics = ts.qr_inflight_only = ts.qr_chip_over = 0;
@@ -585,13 +585,13 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                 printf("  bytecap shadow: pics %u eff-age p50 %.2f p95 %.2f p99 %.2f ms invalid-chip %u, "
                        "would-bind knee2/4/6xfloor500/700 %u/%u/%u/%u/%u/%u, "
                        "headline knee4/floor700 scale p5 %d bound-pic bytes p50 %.1f KB queue p95 %.2f ms (n=%d/%d), "
-                       "stale-dropped-bound %u lost %u, shape %d geom %d cap %d race R%d tgt %d kbps mcs %d qreorder %d predict %d\n",
+                       "stale-dropped-bound %u lost %u, cap %d race R%d tgt %d kbps mcs %d qreorder %d predict %d\n",
                        ts.bc_pics, e50, e95, e99, ts.bc_invalid,
                        ts.bc_bind[0], ts.bc_bind[1], ts.bc_bind[2],
                        ts.bc_bind[3], ts.bc_bind[4], ts.bc_bind[5],
                        s5, b50, q95, ts.nbc_bytes, ts.nbc_queue,
                        ts.bc_stale_bound, ts.bc_lost,
-                       video_strip_shape_profile(), video_strip_geom_profile(), cap,
+                       cap,
                        video_race_rung(), radio_tgt_bitrate(), radio_mcs(),
                        video_queue_reorder(), video_predict());
                 ts.nbc_eff = ts.nbc_bytes = ts.nbc_queue = ts.nbc_scale = 0;

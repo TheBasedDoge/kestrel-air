@@ -7,6 +7,7 @@ extern int checks, failures;
     printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 void test_protocol(void);
+void test_reserved(void);
 void test_crc(void);
 void test_frame(void);
 void test_json(void);
@@ -19,18 +20,10 @@ void test_frame_edge(void);
 void test_aptrack(void);
 void test_power(void);
 void test_standby(void);
-void test_n3(void);
-void test_genlock(void);
 void test_ringcap(void);
-void test_camlock(void);
 void test_race(void);
-void test_early_floor(void);
-void test_strip_shape(void);
+void test_early_frac(void);
 void test_hts_poke(void);
-void test_strip_geom(void);
-void test_search_prune(void);
-void test_strip_overlap(void);
-void test_chroma_qp(void);
 void test_qreorder(void);
 void test_bytecap(void);
 void test_tdd_phase(void);

@@ -30,7 +30,25 @@ static const struct { const char *name, *def, *what; } known[] = {
     { "KA_STRATEGY",   "the ground's", "video_strategy, whatever the ground's INIT_CFG says (app/config.c)" },
     { "KA_DUMP",       "off",          "file: the first KA_DUMP_KB KiB sent, as an Annex-B stream (video/video.c)" },
     { "KA_DUMP_KB",    "8192",         "how much KA_DUMP keeps" },
+    { "KA_EARLY_STRIP_FRAC", "650",    "Early Strip fraction, per mille, until the ground sets it (backends/ar9311/encoder.c)" },
+    { "KA_EARLY_ROW",  "64/90 height", "whole-picture early mark row (backends/ar9311/encoder.c)" },
+    { "KA_SENSOR",     "sc231ai",      "the sensor driver the launcher found (backends/ar9311/pipeline.c)" },
+    { "KA_READY_FILE", "",             "a file written once camera+radio are up (app/app.c)" },
 };
+
+// Deleted controls' env overrides (run 97 prune): setting one must
+// not revive anything - it is named and ignored at start-up, and
+// nothing reads it. The standard state runs regardless.
+static const char *pruned_env[] = {
+    "KA_RDO_SKIP", "KA_LOOP_FILTER_OFF", "KA_STRIP_SHAPE",
+    "KA_STRIP_GEOM", "KA_SEARCH_PRUNE", "KA_STRIP_OVERLAP",
+    "KA_CHROMA_QP",
+};
+int settings_pruned_env(const char *name) {
+    for (unsigned i = 0; i < sizeof(pruned_env) / sizeof(*pruned_env); i++)
+        if (!strcmp(name, pruned_env[i])) return 1;
+    return 0;
+}
 #define NKNOWN ((int)(sizeof(known) / sizeof(known[0])))
 
 const char *env_str(const char *name) {
@@ -65,6 +83,13 @@ void settings_log(void) {
         int k = 0;
         while (k < NKNOWN && (strlen(known[k].name) != n || strncmp(*e, known[k].name, n))) k++;
         if (k < NKNOWN) printf("settings: %s (default %s): %s\n", *e, known[k].def, known[k].what);
-        else printf("settings: %.*s: not a setting kestrel-air knows - ignored\n", (int)n, *e);
+        else {
+            char name[64];
+            snprintf(name, sizeof(name), "%.*s", (int)n, *e);
+            if (settings_pruned_env(name))
+                printf("settings: %s: pruned (run 97) - ignored, the standard state runs\n", *e);
+            else
+                printf("settings: %.*s: not a setting kestrel-air knows - ignored\n", (int)n, *e);
+        }
     }
 }

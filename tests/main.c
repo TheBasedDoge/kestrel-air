@@ -5,6 +5,7 @@ int checks, failures;
 
 int main(void) {
     test_protocol();
+    test_reserved();
     test_crc();
     test_frame();
     test_json();
@@ -17,18 +18,10 @@ int main(void) {
     test_aptrack();
     test_power();
     test_standby();
-    test_n3();
-    test_genlock();
     test_ringcap();
-    test_camlock();
     test_race();
-    test_early_floor();
-    test_strip_shape();
+    test_early_frac();
     test_hts_poke();
-    test_strip_geom();
-    test_search_prune();
-    test_strip_overlap();
-    test_chroma_qp();
     test_qreorder();
     test_bytecap();
     test_tdd_phase();

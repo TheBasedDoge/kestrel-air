@@ -84,18 +84,13 @@
                                // earlyfrac=1 in its info (KA_MSG_INFO); a change takes
                                // effect at the next picture (the encoder channel is
                                // recreated, as a Strips change is).
-#define KA_CMD_GENLOCK  0x47   // s32 LE: genlock phase error, us; + = the air camera's frame
-                               // starts late relative to the ground panel's vblank. The air
-                               // trims its sensor VBLANK (rate only, never a phase step) to
-                               // close it. An air unit that takes it says genlock=1 in its
-                               // info (KA_MSG_INFO). See DESIGN.md section 3. 0x47, not
-                               // 0x45: upstream's Anti-Flicker took 0x45 (KA_CMD_ANTIFLICKER),
-                               // and ours was there first only in our fork.
-#define KA_CMD_TDD_PHASE 0x48  // u8: N3 on (1) or off (0): trim the camera's VBLANK so the
-                               // last strip of a picture leaves the encoder just before a
-                               // TDD video slot opens. An air unit that takes it says
-                               // tddphase=1 in its info (KA_MSG_INFO). 0x48 is the next
-                               // free command (0x40..0x47 are taken).
+// Reserved, never reused (run 97 prune; ground/reserved.h): 0x47
+// genlock, 0x48 TDD phase, 0x4b camera lock, 0x4d binning filter,
+// 0x4e binned 544, 0x4f debug540, 0x54 RDO skip, 0x55 strip shape,
+// 0x56 loop filter, 0x58 strip geom, 0x59 search prune, 0x5a strip
+// overlap, 0x5b chroma QP. Deleted air-side: nothing actuates, no
+// info key advertises them. A ground that still sends one gets its
+// standard value accepted as a no-op and anything else refused.
 #define KA_CMD_RING_CAP 0x49   // u32 LE: Ring Cap, the age bound on the air unit's packet
                                // ring in ms (0: off, the default and today's depth-only
                                // bound; else 4 or 8). Past the cap the encoder's input
@@ -118,67 +113,7 @@
                                // a ground that never sends it leaves today's
                                // behaviour. 0x4a is the next free command
                                // (0x40..0x49 are taken).
-#define KA_CMD_CAM_LOCK 0x4b // u8 enable, u32 LE period_q8 (a frame of the ground's
-                               // screen grid, us x 256), u32 LE anchor_low (the low
-                               // 32 bits of a capture time on that grid, us on the
-                               // air clock): camera lock - the air unit holds its
-                               // captures on the grid by trimming the sensor's frame
-                               // length (VBLANK), at most ten writes a second, and
-                               // restores the nominal rate after 30 s of silence or
-                               // on link loss. An air unit that takes it says
-                               // camlock=1 in its info (KA_MSG_INFO; the SC231AI
-                               // only, whose driver has a writable VBLANK); it
-                               // starts off at every start, so a ground that never
-                               // sends it leaves today's behaviour. 0x4b is the next
-                               // free command (0x40..0x4a are taken; upstream's
-                               // camera lock is 0x46, our Early Strip).
 
-#define KA_CMD_BINNING_FILTER 0x4d // u8 on (1) or off (0): the ISP's
-                               // binning_filter gate (ISP 0x3c40 bit 0,
-                               // fpvOS ar-isp binning_filter parameter).
-                               // The vendor stage has no register image
-                               // (template entry 71 empty), so the bit is
-                               // the whole experiment; it starts off at
-                               // every start and only the ground's saved
-                               // VIDEO > Binning Filter setting turns it
-                               // on. An air unit that takes it says
-                               // binningfilter=1 in its info (the P1's
-                               // SC231AI only). Separate A/B from the
-                               // CVISP scaler 540p output, never a
-                               // default. 0x4d is the next free command
-                               // (0x40..0x4c are taken).
-#define KA_CMD_BINNED544 0x4e // u8 on (1) or off (0): the bench binned
-                               // 960x544 variant of the 540p mode. OFF
-                               // (default, every start) is the CVISP
-                               // scaler 960x540 from 1920x1080. ON: the
-                               // next 960x540@60 pipeline instead loads
-                               // the sensor binned 960x544 (544p60) and
-                               // the encoder crops 544 -> 540 - the
-                               // height-alignment discriminator (540 is
-                               // not a multiple of 8; the fpvOS gate
-                               // admits it exactly, so a refusal is
-                               // hardware). Takes effect at the next
-                               // 540p selection (select 1080p, then
-                               // 540p again). An air unit that takes it
-                               // says binned544=1 in its info. 0x4e is
-                               // the next free command (0x40..0x4d taken).
-#define KA_CMD_DEBUG540 0x4f // TEMPORARY (run 26 bench; remove with the
-                               // ground debug menu): u8 variant, u8 pokes.
-                               // Variant, at the next 960x540@60
-                               // selection: 0 normal (Binned 544 toggle
-                               // decides, scaler default), 1 scaler 2:1
-                               // forced, 2 scaler + binning_filter bit,
-                               // 3 binned 960x544 forced, 4 width-lie
-                               // (binned declared 1920x544), 5 ROW-BIN
-                               // (sensor 0x3215=0x31 alone, 1920x540
-                               // full FOV, scaler halves width). Pokes:
-                               // ratio preset bits 0-1, enable preset
-                               // bits 2-3, out-geom preset bits 4-5,
-                               // written to ar-cvisp's scaler_* params
-                               // at once, read at the next configure.
-                               // An air unit that takes it says
-                               // debug540=1 in its info. 0x4f is the next
-                               // free command (0x40..0x4e taken).
 #define KA_CMD_CODEC_CLOCK 0x52 // u16 LE MHz: the Wave521C codec clock
                                // (VIDEO > Codec Clock; 0 = bootloader
                                // rate, the default and today's
@@ -211,64 +146,6 @@
                                // 0x4c is the next free command (0x40..0x4b
                                // are taken).
 
-#define KA_CMD_RDO_SKIP 0x54 // u8 on (1) or off (0): VIDEO > RDO Skip
-                               // (run 61). 1 sets the Wave5 sequence-init
-                               // rdo_skip open-param bit (fpvOS patch
-                               // 0050, private control 0x1f02) upstream's
-                               // default, where the vendor runs 0:
-                               // rate-distortion optimisation skipped,
-                               // encode cheaper, more bits at the same
-                               // QP (RC pays in QP). lambda_scaling_
-                               // enable stays vendor 0. Sequence-init
-                               // only, so a change recreates the
-                               // encoder channel. Default OFF = vendor
-                               // exactly; starts off every start, only
-                               // the ground's saved setting turns it
-                               // on. An air unit that takes it says
-                               // rdoskip=1 in its info. 0x54 is the next
-                               // free command (0x40..0x53 are taken;
-                               // 0x50/0x51 are KA_MSG_INFO/FRAME).
-#define KA_CMD_STRIP_SHAPE 0x55 // u8 profile: VIDEO > Strip Shape
-                               // (run 61). Per-strip bitrate shares at
-                               // 4 strips: 0 CURRENT (the default,
-                               // row-proportional exactly), 1 MILD
-                               // (weights 750/900/1100/1250 per mille
-                               // on coded rows, renormalised: strip 0
-                               // 28.6% -> 21.8% of bits at 1080p), 2
-                               // STRONG (600/850/1150/1400: strip 0
-                               // 17.6%). Bits move top to bottom at
-                               // constant total: strip 0 is the
-                               // beam-race gate, strip 3 has ~3/4 of
-                               // a panel frame more slack. Live (the
-                               // per-strip bitrate controls), no
-                               // channel recreate; 2/3-strip and
-                               // whole-picture modes stay CURRENT.
-                               // Starts 0 every start. An air unit
-                               // that takes it says stripshape=1 in
-                               // its info. 0x55 is the next free
-                               // command after RDO Skip's 0x54.
-#define KA_CMD_LOOP_FILTER 0x56 // u8 on (1) or off (0): VIDEO > Loop
-                               // Filter (run 62). 1 (the default) is
-                               // today exactly: the Wave5 HEVC
-                               // deblocking loop filter runs, the
-                               // control untouched. 0 sets the
-                               // standard V4L2 HEVC loop-filter
-                               // mode DISABLED at sequence init
-                               // (disable_deblk + no loop filter
-                               // across slices in the PPS, so the
-                               // ground decoder skips it too).
-                               // SAO is already off in the shipped
-                               // stream (the driver never copies
-                               // sao_enable into the open params)
-                               // and stays off in both cells.
-                               // Sequence-init only, so a change
-                               // recreates the encoder channel.
-                               // Starts on every start; only the
-                               // ground's saved setting turns it
-                               // off. An air unit that takes it
-                               // says loopfilter=1 in its info.
-                               // 0x56 is the next free command
-                               // after Strip Shape's 0x55.
 #define KA_CMD_HTS_POKE 0x57 // TEMPORARY bench (run 62, HTS trim
                                // stage 1; remove with the stage-2
                                // driver setting): u16 LE sensor
@@ -282,85 +159,12 @@
                                // ~0.29 ms a step at the bottom row.
                                // Session-only ground-side, never
                                // saved or resent; 2240 at every
-                               // air start. Camera Lock must be
-                               // OFF (refused both ways air-side),
-                               // 1080p60 sc231ai only. An air unit
+                               // air start. 1080p60 sc231ai only.
+                               // An air unit
                                // that takes it says htspoke=1 in
                                // its info (sc231ai only). 0x57 is
                                // the next free command after Loop
                                // Filter's 0x56.
-#define KA_CMD_STRIP_GEOM 0x58 // u8 profile: VIDEO > Strip Geom
-                               // (run 63). 0 CURRENT (the default:
-                               // today's 5/4/4/4 CTU-row split at
-                               // 1080p 4 strips, coded heights
-                               // 336/288/288/264), 1 FRONT1
-                               // (4/4/4/5, coded 272/288/288/328),
-                               // 2 FRONT2 (3/4/5/5, coded
-                               // 208/288/352/328). Front-loading
-                               // moves the top/centre strips'
-                               // encode-out earlier; the last
-                               // strip's is unchanged in the
-                               // serial model (its coded height
-                               // grows - the bench reads margin
-                               // and severe tears, not span).
-                               // 1080p 4 strips only; every other
-                               // mode stays CURRENT whatever the
-                               // setting says. Geometry is
-                               // create-time, so a change
-                               // recreates the channel. No ground
-                               // joiner/decoder change: visible/
-                               // coded heights ride each strip's
-                               // SPS as today. Starts CURRENT
-                               // every start. An air unit that
-                               // takes it says stripgeom=1 in its
-                               // info. 0x58 is the next free
-                               // command after HTS Poke's 0x57.
-#define KA_CMD_SEARCH_PRUNE 0x59 // u8 profile: VIDEO > Search
-                               // Prune (run 63, stage 1). 0
-                               // CURRENT (the default: vendor
-                               // search, both controls untouched,
-                               // byte-identical), 1 MERGE1
-                               // (max_num_merge 2->1), 2 TMVP0
-                               // (temporal MV prediction off), 3
-                               // BOTH. Standard V4L2 HEVC
-                               // controls, read at sequence init,
-                               // so a change recreates the
-                               // channel. Starts CURRENT every
-                               // start. An air unit that takes
-                               // it says searchprune=1 in its
-                               // info. 0x59 is the next free
-                               // command after Strip Geom's
-                               // 0x58.
-#define KA_CMD_STRIP_OVERLAP 0x5a // u8 profile: VIDEO > Strip
-                               // Overlap (run 65). 0 is 16 rows
-                               // coded past each strip join (the
-                               // default, today exactly), 1 is 8
-                               // (48 fewer coded rows a picture
-                               // at 1080p 4 strips; the seam
-                               // check is the verdict). The
-                               // overlap rides every strip
-                               // packet's header byte
-                               // (KA_H_STRIP_OV), so the ground
-                               // joiner needs no change.
-                               // Create-time geometry, so a
-                               // change recreates the channel.
-                               // Starts 16 every start. An air
-                               // unit that takes it says
-                               // stripoverlap=1 in its info.
-                               // 0x5a is the next free command
-                               // after Search Prune's 0x59.
-#define KA_CMD_CHROMA_QP 0x5b // u8 profile: VIDEO > Chroma QP
-                               // (run 65). 0 CURRENT (the
-                               // default: PPS chroma QP offsets
-                               // untouched, byte-identical), 1
-                               // +6, 2 +12 (both Cb and Cr).
-                               // Sequence-init only, so a
-                               // change recreates the channel.
-                               // Starts CURRENT every start. An
-                               // air unit that takes it says
-                               // chromaqp=1 in its info. 0x5b is
-                               // the next free command after
-                               // Strip Overlap's 0x5a.
 #define KA_CMD_QUEUE_REORDER 0x5c // u8 profile: VIDEO > Queue
                                // Reorder (run 66, shadow
                                // stage Q0). 0 OFF (the
