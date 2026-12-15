@@ -487,11 +487,15 @@ static int codec_clock_temp_ticks;
 // Run 45 soak record: peak temperature and seconds spent raised
 // since the clock was last set above 300, on the 10 s line - a
 // codec-500 soak verdict from the log, not from sampling it. And a
-// missing temperature reading while raised is said once: before it
-// was silent, with the 100 C revert blind.
+// missing temperature reading while raised is said at once and
+// re-warned on the same 20-tick (10 s) cadence with the blind
+// seconds (L26: warn-once left a long blind soak looking like a
+// single transient; no auto-revert change - that bound is an
+// Alex decision, not invented here).
 static int codec_clock_peak_x100;
 static int codec_clock_raised_ticks;   // 500 ms adc ticks above 300
 static int codec_clock_temp_blind;
+static int codec_clock_blind_ticks;    // 500 ms adc ticks blind
 static void codec_clock_write(int mhz) {
     const char *path = "/sys/module/wave5/parameters/codec_clock_mhz";
     FILE *f = fopen(path, "w");
@@ -513,6 +517,7 @@ static void codec_clock_write(int mhz) {
         codec_clock_raised_ticks = 0;
     }
     codec_clock_temp_blind = 0;
+    codec_clock_blind_ticks = 0;
     char v[16] = "?";
     f = fopen(path, "r");
     if (f) { if (!fgets(v, sizeof(v), f)) v[0] = '?', v[1] = 0; fclose(f); }
@@ -535,14 +540,18 @@ void camera_codec_clock_set(int mhz) {
 void camera_codec_clock_temp_check(int temp_x100) {
     if (!codec_clock_mhz) return;
     if (temp_x100 == INT_MIN) {   // no reading: the revert is blind
-        if (!codec_clock_temp_blind) {
+        codec_clock_blind_ticks++;
+        if (!codec_clock_temp_blind ||
+            ++codec_clock_temp_ticks >= 20) {   // adc ticks 500 ms
             codec_clock_temp_blind = 1;
-            printf("camera: codec clock %d MHz: SoC temperature unavailable - the 100 C revert is blind\n",
-                   codec_clock_mhz);
+            codec_clock_temp_ticks = 0;
+            printf("camera: codec clock %d MHz: SoC temperature unavailable - the 100 C revert is blind (blind %d s)\n",
+                   codec_clock_mhz, codec_clock_blind_ticks / 2);
         }
         return;
     }
     codec_clock_temp_blind = 0;
+    codec_clock_blind_ticks = 0;
     if (temp_x100 > codec_clock_peak_x100) codec_clock_peak_x100 = temp_x100;
     if (codec_clock_mhz > 300) codec_clock_raised_ticks++;
     if (temp_x100 >= 10000 && codec_clock_mhz > 300) {

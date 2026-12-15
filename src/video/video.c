@@ -152,17 +152,22 @@ void video_set_predict(int profile) {
 }
 int video_predict(void) { return predict_profile; }
 
-// Byte Cap shadow (run 68): starts OFF every start, never saved
-// air-side; only the ground's saved setting turns it on, and
-// only where the info said bytecap=1. OFF is today exactly: no
-// snapshot calls, no extra log lines. SHADOW actuates nothing -
-// no scale enters radio_tgt_bitrate() or set_venc_bitrate - and
-// a profile above SHADOW clamps to SHADOW, so actuation cannot
-// be reached from a ground that offers it early.
+// Byte Cap: SOFT/HARD actuate (avg half capacity + peak cap,
+// scale earned per picture in radio_tgt_bitrate); legacy
+// stored SHADOW=1 is now SOFT, garbage coerces to OFF, never
+// HARD. Starts OFF every start, never saved air-side; only
+// the ground's saved setting turns it on, and only where the
+// info said bytecap=1. The knee/floor grid snapshot below is
+// counterfactual evidence only and actuates nothing. Picture
+// bytes accumulate in every mode (OFF is the bytecap5s A/B
+// baseline) in byte_cap_accum (bytecap.h): a lost frame_end
+// drops the partial at the next picture's pts boundary
+// (carry_drops) instead of inflating it, and a profile change
+// or venc recreate resets the earned scale to 1000.
 static volatile int byte_cap_profile;   // 0 OFF, 1 SOFT, 2 HARD
 static volatile int byte_cap_scale_permille = 1000;
 static volatile unsigned byte_cap_spills, byte_cap_pics;
-static uint32_t byte_cap_pic_bytes;
+static bytecap_accum byte_cap_accum = { .scale_permille = 1000 };
 // 5 s effectiveness window (bytecap.h): fed per completed
 // picture in every mode, taken/reset by the stats print and
 // reset on a profile change so modes never mix in one line.
@@ -174,8 +179,9 @@ void video_set_byte_cap(int profile) {
         printf("video: byte cap %s (avg half capacity, peak cap 90%% frame, predictive)\n",
                profile ? bytecap_mode_name(profile) : "off");
     if (profile != byte_cap_profile) {
-        byte_cap_pic_bytes = 0; byte_cap_spills = byte_cap_pics = 0;
-        byte_cap_scale_permille = 1000;
+        bytecap_accum_reset(&byte_cap_accum);
+        byte_cap_spills = byte_cap_pics = 0;
+        byte_cap_scale_permille = byte_cap_accum.scale_permille;
         pthread_mutex_lock(&byte_cap_win_mtx);
         bytecap_win_reset(&byte_cap_win);
         pthread_mutex_unlock(&byte_cap_win_mtx);
@@ -487,7 +493,11 @@ static void *read_thread(void *arg) {
             stash_len = 0;
             slice_idx = 0;        // ours: the new channel starts a new picture
             p_bytes = 0;
-            byte_cap_pic_bytes = 0;
+            // Fresh channel: drop any partial picture and the
+            // scale it (or its predecessor) earned - a stale
+            // scale must not price the new channel (L14).
+            bytecap_accum_reset(&byte_cap_accum);
+            byte_cap_scale_permille = byte_cap_accum.scale_permille;
             continue;
         }
 
@@ -648,17 +658,23 @@ static void *read_thread(void *arg) {
                                 qreorder_chip_ok(chip, allow), snap.trunc);
             if (strip_idx == 0) { qr_opp_us = opp; qr_chip = chip; }
         }
-        // Byte Cap shadow (run 68): at strip 0's put, snapshot
-        // the queue state a cap would price (eff-age: ring head
-        // age + chip age-equivalent, the Ring Cap terms; chip
-        // fresh under 50 ms cap-on / 150 ms cap-off, else
-        // invalid - unknown, never treated as empty), then carry
-        // every strip's bytes to the picture's total. SHADOW
-        // only; OFF takes no snapshot and applies no scale -
-        // there is no scale input to apply it to in this build.
-        { // whole-picture too: scale never stale. Picture bytes
-          // accumulate in every mode (OFF is the bytecap5s A/B
-          // baseline); the shadow snapshot stays profile-only.
+        // Byte Cap: SOFT/HARD actuate via the peak scale earned
+        // at frame_end below (radio_tgt_bitrate prices the next
+        // picture with it). At strip 0's put, also snapshot the
+        // queue state the counterfactual knee/floor grid would
+        // price (eff-age: ring head age + chip age-equivalent,
+        // the Ring Cap terms; chip fresh under 50 ms cap-on /
+        // 150 ms cap-off, else invalid - unknown, never treated
+        // as empty); the grid is evidence only, OFF takes no
+        // snapshot.
+        { // whole-picture too: scale re-earned every picture.
+          // Picture bytes accumulate in every mode (OFF is the
+          // bytecap5s A/B baseline), keyed by f.pts: all strips
+          // of a picture share it and the next picture's is
+          // greater, so a lost frame_end drops the partial at
+          // the boundary (carry_drops) instead of inflating
+          // this picture. seq/strip_idx cannot key it - both
+          // derive from slice_idx, reset only by frame_end.
             if (byte_cap_profile && strip_idx == 0) {
                 uint64_t head_t = 0;
                 const int64_t head_age =
@@ -678,18 +694,24 @@ static void *read_thread(void *arg) {
             }
             if (byte_cap_profile)
                 tstat_bytecap_put(seq, HDR + EXT + plen + 4, f.frame_end);
-            byte_cap_pic_bytes += HDR + EXT + plen + 4;
+            if (bytecap_accum_add(&byte_cap_accum, f.pts,
+                                  HDR + EXT + plen + 4)) {
+                pthread_mutex_lock(&byte_cap_win_mtx);
+                byte_cap_win.carry_drops++;
+                pthread_mutex_unlock(&byte_cap_win_mtx);
+            }
             if (f.frame_end) {
                 const int thr = radio_throughput();
                 const int cap = bytecap_frame_cap_bytes(
                     thr, fps > 0 ? fps : venc_fps);
+                const int pic_bytes = bytecap_accum_finish(
+                    &byte_cap_accum, cap, byte_cap_profile);
+                byte_cap_scale_permille = byte_cap_accum.scale_permille;
                 byte_cap_pics++;
-                if (cap > 0 && (int)byte_cap_pic_bytes > cap)
+                if (cap > 0 && pic_bytes > cap)
                     byte_cap_spills++;
-                byte_cap_scale_permille = bytecap_peak_scale(
-                    (int)byte_cap_pic_bytes, cap, byte_cap_profile);
                 bytecap_pic pic = {
-                    .pic_bytes = (int)byte_cap_pic_bytes,
+                    .pic_bytes = pic_bytes,
                     .frame_cap_bytes = cap,
                     .scale_permille = byte_cap_scale_permille,
                     .thr_kbps = thr,
@@ -699,7 +721,6 @@ static void *read_thread(void *arg) {
                 pthread_mutex_lock(&byte_cap_win_mtx);
                 bytecap_win_add(&byte_cap_win, byte_cap_profile, &pic);
                 pthread_mutex_unlock(&byte_cap_win_mtx);
-                byte_cap_pic_bytes = 0;
             }
         }
         ring_put(pkt, HDR + EXT + plen + 4, t_got, seq, strip_idx, f.type,
@@ -811,9 +832,9 @@ static void *send_thread(void *arg) {
             drop_seq = -1;
             if (h[KA_H_TYPE] != 1 && ringcap_stale(cap, age)) {
                 drop_seq = pic;
-                // Byte Cap shadow: a bound picture Ring Cap
-                // stale-dropped anyway is redundant where it
-                // matters (counted once, at the head slice).
+                // Byte Cap grid evidence: a bound picture Ring
+                // Cap stale-dropped anyway is redundant where
+                // it matters (counted once, at the head slice).
                 if (byte_cap_profile) tstat_bytecap_dropped(pic);
                 __atomic_add_fetch(&ringcap_stale_pics, 1, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&ringcap_stale_slices, 1, __ATOMIC_RELAXED);
@@ -941,8 +962,9 @@ static void *send_thread(void *arg) {
         // shows that gap.
         if (strip == 0 && qr_chip != -2)
             tstat_qreorder_queue(qr_opp_us, t_start > t_got ? t_start - t_got : 0);
-        // Byte Cap shadow: strip 0's measured queue time, joined
-        // by seq to its put snapshot (SHADOW only).
+        // Byte Cap grid evidence: strip 0's measured queue
+        // time, joined by seq to its put snapshot (profile on
+        // only; the grid itself actuates nothing).
         if (byte_cap_profile && strip == 0)
             tstat_bytecap_queue(pic_seq, t_start > t_got ? t_start - t_got : 0);
         // Packet-length counters (run 68, always on): this

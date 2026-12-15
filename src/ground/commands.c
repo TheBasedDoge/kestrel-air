@@ -28,6 +28,7 @@
 #include "kestrel_air.h"
 #include "radio/power_levels.h"
 #include "radio/radio.h"
+#include "setting_domains_air.h"  // generated domains (strip overlap)
 #include "video/video.h"
 
 static volatile int init_busy;
@@ -392,11 +393,24 @@ void dispatch(const uint8_t *p, int len) {
     // Predictive MCS (u8 profile 0 OFF / 1 SHADOW): the ground runs
     // the predictor; the air records it for log context only.
     case KA_CMD_PREDICT: if (len >= 2) video_set_predict(p[1]); break;
-    // Byte Cap (u8 profile 0 OFF / 1 SHADOW): log-only would-be
-    // scale grid, no bitrate scale applied. Starts OFF; above 1
-    // clamps to SHADOW.
+    // Byte Cap (u8 profile 0 OFF / 1 SOFT / 2 HARD): SOFT/HARD
+    // actuate (avg half capacity + peak cap scale); legacy
+    // stored SHADOW=1 is now SOFT, garbage coerces to OFF,
+    // never HARD. Starts OFF.
     case KA_CMD_BYTE_CAP: if (len >= 2) video_set_byte_cap(p[1]); break;
-    case 0x5a: if (len >= 2) video_set_strip_overlap(p[1]==1?8:p[1]==2?0:16); break; // strip overlap profile 0=16 1=8 2=0
+    // Strip Overlap (0x5a, u8 profile): generated domain
+    // 0/1/2 = 16/8/0 rows (labels pinned in test_bytecap.c);
+    // garbage coerces to 0 = 16 rows, never to 0 rows.
+    case 0x5a: if (len >= 2) {
+        _Static_assert(KA_SETTING_STRIP_OVERLAP_COUNT == 3 &&
+                       KA_SETTING_STRIP_OVERLAP_DEFAULT == 0 &&
+                       KA_SETTING_STRIP_OVERLAP_SKY_CMD == 0x5a,
+                       "strip overlap domain drifted");
+        static const int overlap_rows[KA_SETTING_STRIP_OVERLAP_COUNT] =
+            {16, 8, 0};
+        video_set_strip_overlap(
+            overlap_rows[ka_setting_strip_overlap_coerce(p[1])]);
+    } break;
     // No flight logs on the air unit's flash any more, whatever the goggle's
     // Debug Info says (/tmp/air.log, in RAM, has the same output).
     case KA_CMD_LOGS:     break;

@@ -4,7 +4,7 @@
 #include "video/pktsize.h"
 
 void test_bytecap(void) {
-    // Profile clamp: OFF/SHADOW only, actuation cannot be reached.
+    // Profile clamp: OFF/SOFT/HARD actuate; garbage -> OFF.
     CHECK(bytecap_clamp(-1) == 0 && bytecap_clamp(0) == 0);
     CHECK(bytecap_clamp(1) == 1 && bytecap_clamp(2) == 2 && bytecap_clamp(9) == 0);
     // Generated domain header (src/setting_domains_air.h, from
@@ -23,6 +23,21 @@ void test_bytecap(void) {
     CHECK(!strcmp(ka_setting_byte_cap_labels[1], "SOFT") &&
           !strcmp(ka_setting_byte_cap_capability, "bytecap") &&
           ka_setting_e2e_ts_capability == 0);
+    // Strip Overlap rows map (commands.c 0x5a): index by coerced
+    // profile into {16,8,0} - sound only while generated vals
+    // are 0/1/2 in label order "16"/"8"/"0"; pin both here so a
+    // regen that reorders the domain fails this test, not the
+    // flight. Garbage coerces to 0 (16 rows), never 2 (0 rows).
+    CHECK(ka_setting_strip_overlap_vals[0] == 0 &&
+          ka_setting_strip_overlap_vals[1] == 1 &&
+          ka_setting_strip_overlap_vals[2] == 2 &&
+          !strcmp(ka_setting_strip_overlap_labels[0], "16") &&
+          !strcmp(ka_setting_strip_overlap_labels[1], "8") &&
+          !strcmp(ka_setting_strip_overlap_labels[2], "0"));
+    CHECK(ka_setting_strip_overlap_coerce(0) == 0 &&
+          ka_setting_strip_overlap_coerce(1) == 1 &&
+          ka_setting_strip_overlap_coerce(-1) == 0 &&
+          ka_setting_strip_overlap_coerce(9) == 0);
     CHECK(bytecap_frame_cap_bytes(40000, 60) == 74999);
     CHECK(bytecap_peak_scale(75000, 75000, 2) == 1000);
     CHECK(bytecap_peak_scale(150000, 75000, 1) == 700);
@@ -96,6 +111,7 @@ void test_bytecap(void) {
         }
         // Same index convention as tstat_pct_sorted.
         CHECK(bytecap_win_p95(&w20) == 19000);
+        w.carry_drops = 2;   // lost frame_ends in the window (L14)
         char line[512];
         bytecap_format_5s(line, sizeof(line), 2, 5000, 60, &w, 250,
                           9000, 3, 7, 12345);
@@ -104,7 +120,8 @@ void test_bytecap(void) {
               strstr(line, "avg_pre_peak_kbps_mean=20000") &&
               strstr(line, "spills=2/3") &&
               strstr(line, "floor_hits=1 cap_binds=2") &&
-              strstr(line, "ring_p95=3 ring_max=7"));
+              strstr(line, "ring_p95=3 ring_max=7") &&
+              strstr(line, "carry_drops=2"));
     }
     {
         // SOFT floor hit at 700; OFF: scale 1000, no binds or
@@ -128,11 +145,74 @@ void test_bytecap(void) {
         CHECK(strstr(line, "bytecap5s mode=OFF running=0") == line);
         CHECK(strstr(line, "scale_mean=1000 scale_min=1000 scale_now=1000"));
         CHECK(strstr(line, "floor_hits=0 cap_binds=0"));
+        CHECK(strstr(line, "carry_drops=0"));
         // Empty window still formats (link down / no pictures).
         bytecap_win_reset(&w);
         bytecap_format_5s(line, sizeof(line), 0, 5000, 60, &w, 1000,
                           0, -1, -1, -1);
         CHECK(strstr(line, "spills=0/0") && strstr(line, "scale_mean=1000"));
+    }
+
+    // Picture-byte accumulator (L14): complete pictures are
+    // byte-identical to the old bare counter; a lost frame_end
+    // drops the partial at the next picture's id boundary
+    // instead of inflating it; reset (profile change / venc
+    // recreate) clears partial + earned scale, keeps the
+    // cumulative carry count.
+    {
+        bytecap_accum a; bytecap_accum_init(&a);
+        CHECK(a.scale_permille == 1000 && !a.open &&
+              bytecap_accum_carry_drops(&a) == 0);
+        // Complete picture, 4 strips of one pts: no carry, total
+        // exact, scale earned at finish (2x cap SOFT -> 700).
+        CHECK(bytecap_accum_add(&a, 1000, 40000) == 0);
+        CHECK(bytecap_accum_add(&a, 1000, 40000) == 0);
+        CHECK(bytecap_accum_add(&a, 1000, 40000) == 0);
+        CHECK(bytecap_accum_add(&a, 1000, 30000) == 0);
+        CHECK(bytecap_accum_finish(&a, 75000, 1) == 150000);
+        CHECK(a.scale_permille == 700 && !a.open && a.bytes == 0);
+        // Next complete picture under cap re-earns 1000.
+        CHECK(bytecap_accum_add(&a, 2000, 50000) == 0);
+        CHECK(bytecap_accum_finish(&a, 75000, 1) == 50000);
+        CHECK(a.scale_permille == 1000);
+        // Lost frame_end: picture 3000 partial (2 strips), then
+        // 4000 arrives - partial dropped+counted, 4000's total
+        // is its own bytes only, scale from 4000 alone.
+        CHECK(bytecap_accum_add(&a, 3000, 60000) == 0);
+        CHECK(bytecap_accum_add(&a, 3000, 60000) == 0);
+        CHECK(bytecap_accum_add(&a, 4000, 50000) == 1);
+        CHECK(bytecap_accum_carry_drops(&a) == 1);
+        CHECK(bytecap_accum_add(&a, 4000, 25000) == 0);
+        CHECK(bytecap_accum_finish(&a, 75000, 1) == 75000);
+        CHECK(a.scale_permille == 1000);   // not priced on 195000
+        // Boundary after a finished picture is not a carry,
+        // however far the id jumps.
+        CHECK(bytecap_accum_add(&a, 9000, 10000) == 0);
+        CHECK(bytecap_accum_finish(&a, 75000, 2) == 10000);
+        CHECK(bytecap_accum_carry_drops(&a) == 1);
+        // Constant id (pts stuck at 0): no boundary ever fires,
+        // old carry behaviour, never a false drop.
+        CHECK(bytecap_accum_add(&a, 0, 60000) == 0);
+        CHECK(bytecap_accum_add(&a, 0, 60000) == 0);
+        CHECK(bytecap_accum_finish(&a, 75000, 1) == 120000);
+        CHECK(a.scale_permille == 700);   // 75000*1000/120000=625 -> floor
+        CHECK(bytecap_accum_carry_drops(&a) == 1);
+        // Reset mid-picture (recreate/profile): partial gone
+        // without a carry count, stale scale cleared to 1000,
+        // cumulative carry_drops kept.
+        CHECK(bytecap_accum_add(&a, 5000, 60000) == 0);
+        bytecap_accum_reset(&a);
+        CHECK(!a.open && a.bytes == 0 && a.scale_permille == 1000);
+        CHECK(bytecap_accum_carry_drops(&a) == 1);
+        // First picture after reset starts clean even reusing
+        // the pre-reset id (recreate may restart pts).
+        CHECK(bytecap_accum_add(&a, 5000, 50000) == 0);
+        CHECK(bytecap_accum_finish(&a, 75000, 1) == 50000);
+        CHECK(a.scale_permille == 1000);
+        // OFF finish: scale 1000 by fiat, total still exact.
+        CHECK(bytecap_accum_add(&a, 6000, 150000) == 0);
+        CHECK(bytecap_accum_finish(&a, 75000, 0) == 150000);
+        CHECK(a.scale_permille == 1000);
     }
 
     // Packet cliff (pktsize.h): 10,213 data bytes a write, KA

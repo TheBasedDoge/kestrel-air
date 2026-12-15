@@ -1,27 +1,24 @@
-// Byte Cap shadow (VIDEO > Byte Cap, KA_CMD_BYTE_CAP, run 68):
-// log-only measurement of a queue-aware per-picture byte cap
-// (round12/tail-levers.md section 2, shadow stage). Pure logic
-// the host tests can drive; video.c/stats.c own the threads and
-// counters. SHADOW changes no bitrate, no send order and no
-// header byte - no scale is applied anywhere, and profiles above
-// SHADOW do not exist in this build (the air clamps them to
-// SHADOW, so a ground that offers actuation early cannot
-// actuate). Actuation, if the shadow gate passes, is one scale
-// inside radio_tgt_bitrate() shared with Predictive MCS stage
-// P2 - never a direct set_venc_bitrate cut, which the read
-// thread's target loop would fight.
+// Byte Cap (VIDEO > Byte Cap, KA_CMD_BYTE_CAP): SOFT/HARD
+// actuate (run102): average bitrate held at half link capacity
+// plus a peak per-picture byte cap whose earned scale prices
+// the next picture inside radio_tgt_bitrate() - never a direct
+// set_venc_bitrate cut, which the read thread's target loop
+// would fight. Legacy stored SHADOW=1 is now SOFT (both-flash
+// pairing; capability token "bytecap" unchanged); garbage
+// coerces to OFF, never HARD. Pure logic the host tests can
+// drive; video.c/stats.c own the threads and counters.
 //
-// The question the shadow answers: at strip 0's ring-put, what
-// scale would a cap computed from the queue state then (eff-age:
-// ring head age + chip age-equivalent, the Ring Cap terms) have
-// asked for, and what did that picture then realise (its bytes,
-// strip 0's queue time, whether Ring Cap stale-dropped it
-// anyway)? The candidate family is a grid, not a picked
-// threshold - knee {2,4,6} ms x floor {500,700} permille, scale
-// 1000 at or under the knee, linear to the floor at 12 ms - so
-// the flight data picks the rule instead of taste (the predict
-// shadow pattern). The headline cell knee 4 / floor 700 carries
-// the bound-picture bytes/queue samples in the 5 s line.
+// The knee/floor grid below is the old shadow family, kept as
+// counterfactual evidence only: at strip 0's ring-put, what
+// scale would a queue-priced cap (eff-age: ring head age +
+// chip age-equivalent, the Ring Cap terms) have asked for, and
+// what did that picture then realise (its bytes, strip 0's
+// queue time, whether Ring Cap stale-dropped it anyway)?
+// Knee {2,4,6} ms x floor {500,700} permille, scale 1000 at or
+// under the knee, linear to the floor at 12 ms. The headline
+// cell knee 4 / floor 700 carries the bound-picture
+// bytes/queue samples in the 5 s line. The grid actuates
+// nothing; SOFT/HARD actuation is the peak scale below.
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
@@ -89,6 +86,71 @@ static inline int bytecap_floor_hit(int pic_bytes, int cap_bytes,
            scale_permille == bytecap_peak_floor(profile);
 }
 
+// ---- picture-byte accumulator (L14 carry) ------------------
+// Whole-picture bytes summed slice by slice; at frame_end the
+// total earns the next picture's peak scale. The boundary
+// signal is the picture id the caller passes (video.c: f.pts -
+// every strip/slice of a picture shares it, the next picture's
+// is strictly greater; seq/strip_idx cannot serve, both derive
+// from slice_idx, which only resets on frame_end). If a slice
+// of a new picture arrives while the previous never saw
+// frame_end, the partial total is dropped and counted
+// (carry_drops) instead of inflating the new picture's
+// bytes/spill/scale. A constant id (pts stuck at 0) never
+// fires the boundary: behaviour degrades to the old carry,
+// never a false drop. Complete pictures are byte-identical to
+// the old bare counter. Reset (profile change, venc recreate)
+// discards any partial and clears the earned scale to 1000 -
+// a stale scale must not price a fresh channel/profile - but
+// keeps carry_drops, the cumulative evidence. No expiry timer:
+// the scale is re-earned at the next frame_end.
+typedef struct {
+    uint64_t pic_id;      // id of the open picture (open != 0)
+    int open;             // slices seen, frame_end not yet
+    uint32_t bytes;       // open picture's bytes so far
+    int scale_permille;   // scale earned by the last finished pic
+    unsigned carry_drops; // partials dropped at a boundary
+} bytecap_accum;
+static inline void bytecap_accum_init(bytecap_accum *a) {
+    memset(a, 0, sizeof(*a));
+    a->scale_permille = 1000;
+}
+static inline void bytecap_accum_reset(bytecap_accum *a) {
+    a->pic_id = 0;
+    a->open = 0;
+    a->bytes = 0;
+    a->scale_permille = 1000;
+}
+// Add one slice's bytes; returns 1 iff a carry-drop happened
+// (previous picture abandoned at this boundary).
+static inline int bytecap_accum_add(bytecap_accum *a, uint64_t pic_id,
+                                    uint32_t nbytes) {
+    int carry = 0;
+    if (a->open && pic_id != a->pic_id) {
+        a->bytes = 0;
+        a->carry_drops++;
+        carry = 1;
+    }
+    a->open = 1;
+    a->pic_id = pic_id;
+    a->bytes += nbytes;
+    return carry;
+}
+// frame_end: close the picture, earn its scale, return its
+// total bytes. The earned scale is a->scale_permille.
+static inline int bytecap_accum_finish(bytecap_accum *a, int cap_bytes,
+                                       int profile) {
+    const int total = (int)a->bytes;
+    a->scale_permille = bytecap_peak_scale(total, cap_bytes, profile);
+    a->open = 0;
+    a->bytes = 0;
+    a->pic_id = 0;
+    return total;
+}
+static inline unsigned bytecap_accum_carry_drops(const bytecap_accum *a) {
+    return a->carry_drops;
+}
+
 // Cell order: knee-major, floor minor -
 //   0: 2/500  1: 2/700  2: 4/500  3: 4/700  4: 6/500  5: 6/700
 static inline int bytecap_knee_ms(int cell) {
@@ -136,7 +198,7 @@ static inline int bytecap_binds(int scale_permille) {
 // local link is visible instead of silently conflated.
 #define BYTECAP_WIN_SAMPLES 1024
 typedef struct {
-    unsigned pics, spills, floor_hits, cap_binds;
+    unsigned pics, spills, floor_hits, cap_binds, carry_drops;
     uint64_t sum_bytes, sum_cap_kbps, sum_thr_kbps;
     uint64_t sum_avg_kbps, sum_tgt_kbps, sum_scale;
     int scale_min, max_bytes, last_frame_cap_bytes, n_samples;
@@ -194,6 +256,8 @@ static inline int bytecap_win_mean(uint64_t sum, unsigned n) {
 // ring/chip are at print time. enc_pic_kbps is measured:
 // whole-picture packet bytes (strip overhead included) over
 // win_ms. ring_p95/max and chip_p95_bytes are -1 unsampled.
+// carry_drops counts partial pictures dropped at a picture
+// boundary in the window (lost frame_end, L14); 0 is normal.
 static inline int bytecap_format_5s(char *buf, size_t len, int profile,
                                     int win_ms, int fps,
                                     const bytecap_window *w, int scale_now,
@@ -207,7 +271,7 @@ static inline int bytecap_format_5s(char *buf, size_t len, int profile,
         "frame_cap_bytes=%d pic_bytes_mean=%d pic_bytes_p95=%d "
         "pic_bytes_max=%d spills=%u/%u floor_hits=%u cap_binds=%u "
         "enc_cmd_kbps=%d enc_pic_kbps=%d ring_p95=%d ring_max=%d "
-        "chip_p95_bytes=%d",
+        "chip_p95_bytes=%d carry_drops=%u",
         bytecap_mode_name(profile), profile, win_ms, fps,
         bytecap_win_mean(w->sum_cap_kbps, w->pics),
         bytecap_win_mean(w->sum_thr_kbps, w->pics),
@@ -219,5 +283,5 @@ static inline int bytecap_format_5s(char *buf, size_t len, int profile,
         w->max_bytes, w->spills, w->pics, w->floor_hits, w->cap_binds,
         enc_cmd_kbps,
         win_ms > 0 ? (int)(w->sum_bytes * 8 / (uint64_t)win_ms) : 0,
-        ring_p95, ring_max, chip_p95_bytes);
+        ring_p95, ring_max, chip_p95_bytes, w->carry_drops);
 }
