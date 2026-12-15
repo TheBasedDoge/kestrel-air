@@ -6,7 +6,7 @@
 void test_bytecap(void) {
     // Profile clamp: OFF/SHADOW only, actuation cannot be reached.
     CHECK(bytecap_clamp(-1) == 0 && bytecap_clamp(0) == 0);
-    CHECK(bytecap_clamp(1) == 1 && bytecap_clamp(2) == 2 && bytecap_clamp(9) == 2);
+    CHECK(bytecap_clamp(1) == 1 && bytecap_clamp(2) == 2 && bytecap_clamp(9) == 0);
     CHECK(bytecap_frame_cap_bytes(40000, 60) == 74999);
     CHECK(bytecap_peak_scale(75000, 75000, 2) == 1000);
     CHECK(bytecap_peak_scale(150000, 75000, 1) == 700);
@@ -52,7 +52,7 @@ void test_bytecap(void) {
     CHECK(!strcmp(bytecap_mode_name(0), "OFF"));
     CHECK(!strcmp(bytecap_mode_name(1), "SOFT"));
     CHECK(!strcmp(bytecap_mode_name(2), "HARD"));
-    CHECK(!strcmp(bytecap_mode_name(9), "HARD"));
+    CHECK(!strcmp(bytecap_mode_name(9), "OFF"));
     CHECK(bytecap_peak_floor(0) == 1000 && bytecap_peak_floor(1) == 700 &&
           bytecap_peak_floor(2) == 250);
     {

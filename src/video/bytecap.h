@@ -36,8 +36,9 @@
 #define BYTECAP_HEADLINE 3 // knee 4 ms, floor 700 (cell order below)
 
 static inline int bytecap_clamp(int profile) {
-    return profile <= 0 ? BYTECAP_OFF
-         : profile >= 2 ? BYTECAP_HARD : BYTECAP_SOFT;
+    // Identity-or-0 (run103 adversarial): out-of-domain garbage
+    // normalizes to OFF, never HARD.
+    return (profile >= 0 && profile <= 2) ? profile : BYTECAP_OFF;
 }
 // Run102 two mechanisms (Alex): (1) average bitrate held at
 // half current link capacity (radio_tgt_bitrate), (2) peak
