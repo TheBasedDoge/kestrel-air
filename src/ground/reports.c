@@ -213,7 +213,8 @@ static void send_info(void) {
 #else
                            "",
 #endif
-                           strstr(fw, "open8030") ? "retxcap=1\nrace=1\n" : "");
+                           strstr(fw, "open8030") ? "retxcap=1\n" KA_LINK_FALLBACK_CAPABILITY
+                                                KA_LINK_FALLBACK_LEGACY_CAPABILITY : "");
         if (len > (int)sizeof(m)) len = sizeof(m);
         printf("ground: info:");
         for (char *k = m + 1, *e; k < m + len && (e = memchr(k, '\n', (size_t)(m + len - k))); k = e + 1)

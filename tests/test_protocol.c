@@ -36,8 +36,12 @@ void test_protocol(void) {
     CHECK(KA_CMD_MAX_KBPS == 0x40 && KA_CMD_MAX_BW == 0x41 && KA_CMD_LOGS == 0x42 &&
           KA_CMD_MAX_EXP == 0x43 && KA_CMD_STRIPS == 0x44 && KA_CMD_ANTIFLICKER == 0x45 &&
           KA_CMD_EARLY_STRIP_FRAC == 0x46 && KA_CMD_RING_CAP == 0x49 &&
-          KA_CMD_LINK_PROFILE == 0x4a && KA_CMD_RACE == 0x4c &&
+          KA_CMD_LINK_PROFILE == 0x4a && KA_CMD_LINK_FALLBACK == 0x4c &&
           KA_CMD_CODEC_CLOCK == 0x52 && KA_CMD_BITRATE_SHARE == 0x53 &&
           KA_CMD_HTS_POKE == 0x57 && KA_CMD_QUEUE_REORDER == 0x5c &&
           KA_CMD_PREDICT == 0x5d && KA_CMD_BYTE_CAP == 0x5e);
+    // Run108 rename: dual capability advertisement keeps old ground
+    // actuating new air; the command byte above is unchanged.
+    CHECK(strcmp(KA_LINK_FALLBACK_CAPABILITY, "linkfallback=1\n") == 0);
+    CHECK(strcmp(KA_LINK_FALLBACK_LEGACY_CAPABILITY, "race=1\n") == 0);
 }

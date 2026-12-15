@@ -21,7 +21,7 @@ void test_aptrack(void);
 void test_power(void);
 void test_standby(void);
 void test_ringcap(void);
-void test_race(void);
+void test_link_fallback(void);
 void test_early_frac(void);
 void test_hts_poke(void);
 void test_qreorder(void);

@@ -1056,7 +1056,7 @@ void roi_update(int on) {
     static int side = -1;
     if (side < 0) { side = env_int("KA_FOCUS_QP", 6); side = side < 1 ? 1 : side > 25 ? 25 : side; }
     const int mode = cfg_get("ch0_focus_en", 0);
-    const int want = mode == 1 || video_race_focus() || (mode == 0 && on && radio_mcs() < 1) ? side : 0;
+    const int want = mode == 1 || video_link_fallback_focus() || (mode == 0 && on && radio_mcs() < 1) ? side : 0;
     if (want == side_qp_now) return;
     for (int k = 0; k < nstrips; k++)
         if (strip[k].fd >= 0 && set_control(strip[k].fd, V4L2_CID_WAVE5_SIDE_QP, want)) {

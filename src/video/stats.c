@@ -501,9 +501,9 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                        radio_bitrate_share(), tgt,
                        radio_throughput(), radio_mcs());
             }
-            if (video_race_rung() >= 0)
-                printf("  race R%d trim %d permille\n",
-                       video_race_rung(), video_race_trim());
+            if (video_link_fallback_rung() >= 0)
+                printf("  link-fallback R%d trim %d permille\n",
+                       video_link_fallback_rung(), video_link_fallback_trim());
             // Queue Reorder shadow (run 66): printed only where a
             // snapshot was taken this window (SHADOW; OFF takes none
             // and prints nothing - today exactly). Shape/geom/cap/
@@ -552,13 +552,13 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
             // figures are the headline cell (knee 4 ms, floor
             // 700); the grid line is would-bind counts in cell
             // order knee {2,4,6} x floor {500,700}. Shape/geom/
-            // cap/race/tgt/mcs/qreorder/predict context is
+            // cap/link-fallback/tgt/mcs/qreorder/predict context is
             // mandatory, as on the qreorder line. Gate
             // (pre-registered): proceed only if would-bind >=3%
             // of pictures at some grid point with bound strip-0
             // queue p95 >=2 ms chip-ok, the bench RC step test
             // lands >=50% in the next picture, and binds are not
-            // mostly stale-dropped/Race-trimmed; kill if eff-age
+            // mostly stale-dropped/Link-Fallback-trimmed; kill if eff-age
             // p99 <4 ms at range or bound queue p95 <1 ms.
             if (ts.bc_pics) {
                 double e50 = -1, e95 = -1, e99 = -1;
@@ -587,7 +587,7 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                 printf("  bytecap: spills %u/%u scale %d, shadow-grid:  pics %u eff-age p50 %.2f p95 %.2f p99 %.2f ms invalid-chip %u, "
                        "would-bind knee2/4/6xfloor500/700 %u/%u/%u/%u/%u/%u, "
                        "headline knee4/floor700 scale p5 %d bound-pic bytes p50 %.1f KB queue p95 %.2f ms (n=%d/%d), "
-                       "stale-dropped-bound %u lost %u, cap %d race R%d tgt %d kbps mcs %d qreorder %d predict %d\n",
+                       "stale-dropped-bound %u lost %u, cap %d link-fallback R%d tgt %d kbps mcs %d qreorder %d predict %d\n",
                        bc_spills, bc_pics_total, video_byte_cap_scale(),
                        ts.bc_pics, e50, e95, e99, ts.bc_invalid,
                        ts.bc_bind[0], ts.bc_bind[1], ts.bc_bind[2],
@@ -595,7 +595,7 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                        s5, b50, q95, ts.nbc_bytes, ts.nbc_queue,
                        ts.bc_stale_bound, ts.bc_lost,
                        cap,
-                       video_race_rung(), radio_tgt_bitrate(), radio_mcs(),
+                       video_link_fallback_rung(), radio_tgt_bitrate(), radio_mcs(),
                        video_queue_reorder(), video_predict());
                 ts.nbc_eff = ts.nbc_bytes = ts.nbc_queue = ts.nbc_scale = 0;
                 ts.bc_pics = ts.bc_invalid = ts.bc_stale_bound = ts.bc_lost = 0;

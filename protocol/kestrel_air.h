@@ -130,21 +130,25 @@
                                // says codecclock=1 in its info.
                                // 0x52 is the next free command
                                // (0x40..0x51 are taken).
-#define KA_CMD_RACE     0x4c // u8 rung 0/1/2, 0xff off: Race Mode's ladder
-                               // (VIDEO > Race Mode; src/video/race.h). The
+#define KA_CMD_LINK_FALLBACK 0x4c // u8 rung 0/1/2, 0xff off: Link Fallback's ladder
+                               // (VIDEO > Link Fallback; src/video/link_fallback.h). The
                                // ground computes a signal score and steps
                                // share/resend cap/Ring Cap/focus QP between
-                               // R0 Race, R1 Cruise and R2 Weak; RACE locks
+                               // R0 Full, R1 Cruise and R2 Weak; LOCK R0 locks
                                // R0. Fire-and-forget, refreshed at 1 Hz; on
                                // 5 s of silence the air unit falls to the
                                // R2-equivalent fail-safe, on link loss or
                                // 0xff it restores the manual Ring Cap/Link
                                // Profile/focus/share exactly. Starts off at
                                // every start. An air unit that takes it says
-                               // race=1 in its info (only with an Open8030
-                               // radio: the score and resend cap need it).
+                               // linkfallback=1 in its info and also the
+                               // pre-rename race=1 token, so old ground still
+                               // actuates it (only with an Open8030 radio:
+                               // the score and resend cap need it).
                                // 0x4c is the next free command (0x40..0x4b
                                // are taken).
+#define KA_LINK_FALLBACK_CAPABILITY "linkfallback=1\n"
+#define KA_LINK_FALLBACK_LEGACY_CAPABILITY "race=1\n"
 
 #define KA_CMD_HTS_POKE 0x57 // TEMPORARY bench (run 62, HTS trim
                                // stage 1; remove with the stage-2
@@ -219,10 +223,10 @@
                                // strategy share x82 and fps
                                // coefficient exactly); else a flat
                                // share of throughput (menu 500/420/
-                               // 360, the Race rung shares) bypassing
+                               // 360, the Link Fallback rung shares) bypassing
                                // strategy/x82/fps_coef, capped at
                                // today's share at the current MCS so
-                               // it never raises the target. Race
+                               // it never raises the target. Link Fallback
                                // rungs win while active; Max Bitrate
                                // and 40 Mbps still bind. Starts at 0
                                // every start. An air unit that takes

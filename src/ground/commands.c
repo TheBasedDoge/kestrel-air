@@ -381,8 +381,8 @@ void dispatch(const uint8_t *p, int len) {
     // The goggle's Link Profile for this unit's radio (u8; a ground that
     // sends it as a u32 still lands the index in the first byte).
     case KA_CMD_LINK_PROFILE: if (len >= 2) radio_set_link_profile(p[1]); break;
-    // Race Mode rung (u8 0/1/2, 0xff off), refreshed at 1 Hz.
-    case KA_CMD_RACE: if (len >= 2) video_race_set(p[1]); break;
+    // Link Fallback rung (u8 0/1/2, 0xff off), refreshed at 1 Hz.
+    case KA_CMD_LINK_FALLBACK: if (len >= 2) video_link_fallback_set(p[1]); break;
     case KA_CMD_CODEC_CLOCK: if (len >= 3) camera_codec_clock_set(p[1] | (p[2] << 8)); break;
     // TEMPORARY HTS poke (u16 LE HTS, whitelist air-side): session-
     // only bench poke, 2240 normal. Never saved here either.

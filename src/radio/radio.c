@@ -7,7 +7,7 @@
 // "prj 7"), see unit/model.c; branches of the stock code for other boards
 // are left out.
 #include "video/video.h"
-#include "video/race.h"
+#include "video/link_fallback.h"
 #include "camera/image.h"
 #include "app/state.h"
 #include "radio/radio.h"
@@ -165,10 +165,10 @@ static void lp_try(void) {
     __atomic_store_n(&lp_busy, 0, __ATOMIC_RELEASE);
 }
 
-// Race Mode owns the profile while active: the manual selection is
-// stored and restored on race off; the 1 Hz rung refresh must not
+// Link Fallback owns the profile while active: the manual selection is
+// stored and restored on Link Fallback off; the 1 Hz rung refresh must not
 // reset lp_tries, so every apply below is deduped on want.
-static volatile int lp_manual = 1, race_lp_active;
+static volatile int lp_manual = 1, link_fallback_lp_active;
 static void lp_want_set(int profile) {
     if (lp_want == profile) return;
     lp_want = profile;
@@ -181,14 +181,14 @@ void radio_set_link_profile(int profile) {
         return;
     }
     lp_manual = profile;
-    if (race_lp_active) {
-        printf("radio: link profile %d stored (Race Mode owns it until off)\n", profile);
+    if (link_fallback_lp_active) {
+        printf("radio: link profile %d stored (Link Fallback owns it until off)\n", profile);
         return;
     }
     lp_want_set(profile);
 }
 
-// Race Mode's resend cap (Open8030 request 0x0c5a003a, direct
+// Link Fallback's resend cap (Open8030 request 0x0c5a003a, direct
 // override {cap, off}, {0xff,0} clears to the profile's): want /
 // applied / bounded retry like the profile above, deduped so the
 // 1 Hz refresh costs no radio round trip.
@@ -201,7 +201,7 @@ static void rtx_try(void) {
     rtx_last_try = mono_ms();
     rtx_tries++;
     if (!r_is_open8030()) {
-        printf("radio: race resend cap refused: this radio is not Open8030\n");
+        printf("radio: link fallback resend cap refused: this radio is not Open8030\n");
         rtx_applied_cap = cap;
     } else {
         const uint8_t req[2] = { cap < 0 ? 0xff : (uint8_t)cap, (uint8_t)rtx_want_off };
@@ -210,10 +210,10 @@ static void rtx_try(void) {
         const int r = bbc_ioctl(&io, 0x0c5a003a, req, 2, reply, sizeof(reply), &got, 500);
         if (r == 0 && got >= 3) {
             rtx_applied_cap = cap;
-            printf("radio: race resend cap %s (in use %u/off %u, override %u)\n",
+            printf("radio: link fallback resend cap %s (in use %u/off %u, override %u)\n",
                    cap < 0 ? "cleared" : "set", reply[0], reply[1], reply[2]);
         } else {
-            printf("radio: race resend cap not taken (rc %d, reply %u bytes), try %d%s\n",
+            printf("radio: link fallback resend cap not taken (rc %d, reply %u bytes), try %d%s\n",
                    r, got, rtx_tries,
                    rtx_tries >= 10 ? " - given up, the cap stays as it was" : "");
         }
@@ -227,15 +227,15 @@ static void rtx_want_set(int cap, int off) {
     rtx_tries = 0;
     rtx_try();
 }
-void radio_race_rung(int rung) {
+void radio_link_fallback_rung(int rung) {
     if (rung < 0 || rung > 2) return;
-    race_lp_active = 1;
+    link_fallback_lp_active = 1;
     lp_want_set(0);   // LOW LATENCY at every rung
-    rtx_want_set(race_rungs[rung].retx_cap_frames, race_rungs[rung].retx_off_frames);
+    rtx_want_set(link_fallback_rungs[rung].retx_cap_frames, link_fallback_rungs[rung].retx_off_frames);
 }
-void radio_race_off(void) {
-    if (!race_lp_active && rtx_want_cap == -2) return;
-    race_lp_active = 0;
+void radio_link_fallback_off(void) {
+    if (!link_fallback_lp_active && rtx_want_cap == -2) return;
+    link_fallback_lp_active = 0;
     rtx_want_set(-1, 0);          // clear override: profile cap stands
     lp_want_set(lp_manual);       // the pilot's profile back
 }
@@ -268,7 +268,7 @@ static void lp_stats(uint64_t t) {
     }
     if (have_prev) {
         // Run 48: name the cap in force, not just the profile -
-        // a Race override and LOW LATENCY both cap, BALANCED/
+        // a Link Fallback override and LOW LATENCY both cap, BALANCED/
         // QUALITY do not, and the stall deltas read differently
         // under each. -1 uncapped, -2 profile not applied yet.
         int cap_off = 0;
@@ -564,22 +564,22 @@ static int radio_tgt_bitrate_raw(void) {
     };
     int strategy = cfg_get("video_strategy", 0), kbps = 0, thr = throughput, m = r_mcs;
     int relay = radio_relay_mode() ? relay_thr : 0;
-    // Race Mode: the rung's share of the weaker hop, MCS-derated so
+    // Link Fallback: the rung's share of the weaker hop, MCS-derated so
     // it never raises above today's share, guard trim applied. The
     // strategy percentage, the x82 and the fps coefficient (which
     // can silently raise share at 50/60 fps) are bypassed; Max
     // Bitrate and the 40 Mbps ceiling below still bind.
-    const int race_rung = video_race_rung();
-    if (race_rung >= 0 && thr) {
+    const int link_fallback_rung = video_link_fallback_rung();
+    if (link_fallback_rung >= 0 && thr) {
         const int eff = relay > 0 && relay < thr ? relay : thr;
-        kbps = eff * race_share_permille(race_rung, m, video_race_trim()) / 1000;
+        kbps = eff * link_fallback_share_permille(link_fallback_rung, m, video_link_fallback_trim()) / 1000;
         if (kbps < 128) kbps = 128;
         if (r_max_kbps > 0 && kbps > r_max_kbps) kbps = r_max_kbps;
         return kbps > 40000 ? 40000 : kbps;
     }
     // Bitrate Share A/B (run 44): flat share, capped at
-    // today's (race.h bitrate_share_permille), bypassing
-    // strategy/x82/fps_coef like a rung. Race above wins.
+    // today's (link_fallback.h bitrate_share_permille), bypassing
+    // strategy/x82/fps_coef like a rung. Link Fallback above wins.
     // 0 (CURRENT, the default) falls through to today exactly.
     const int share = bitrate_share_permille(r_share_permille, m);
     if (share > 0 && thr) {

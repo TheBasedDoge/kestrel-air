@@ -17,7 +17,7 @@
 #include "video/ringcap.h"
 #include "video/qreorder.h"
 #include "video/bytecap.h"
-#include "video/race.h"
+#include "video/link_fallback.h"
 #include "video/stats.h"
 #include "video/tdd_phase.h"
 #include "camera/image.h"
@@ -91,21 +91,21 @@ volatile unsigned ringcap_venc_downs;   // cap-trip trims (run 44 verdict)
 static volatile int chip_bytes = -1;
 static volatile uint64_t chip_sample_us;
 
-// Race Mode (KA_CMD_RACE, video/race.h): the rung the ground's
+// Link Fallback (KA_CMD_LINK_FALLBACK, video/link_fallback.h): the rung the ground's
 // ladder holds, -1 off. Manual Ring Cap is stored apart and
-// restored on race off/link loss; while race runs the effective cap
+// restored on Link Fallback off/link loss; while Link Fallback runs the effective cap
 // is the rung's 8 ms. Focus QP is forced at R1/R2 by OR-ing into
 // roi_update's want (ch0_focus_en itself is never written, so the
 // manual Focus Mode restores itself). R0 does not force focus off:
 // the pilot's Focus Mode stands there. Silence over 5 s falls to
 // the R2-equivalent fail-safe (never R0, never full manual) until
 // an explicit off, a fresh rung, or link loss.
-static volatile int race_rung = -1;
-static volatile int race_manual_ring_cap;
-static volatile uint64_t race_last_refresh_ms;
-static volatile int race_failsafe;
-static race_guard race_guard_state;
-static volatile int race_trim_permille = 1000;
+static volatile int link_fallback_rung = -1;
+static volatile int link_fallback_manual_ring_cap;
+static volatile uint64_t link_fallback_last_refresh_ms;
+static volatile int link_fallback_failsafe;
+static link_fallback_guard link_fallback_guard_state;
+static volatile int link_fallback_trim_permille = 1000;
 
 static void ring_cap_apply(int ms) {
     if (ms != ring_cap_ms) {
@@ -116,9 +116,9 @@ static void ring_cap_apply(int ms) {
 }
 void video_set_ring_cap(int ms) {
     ms = ms <= 0 ? 0 : ms > 25 ? 25 : ms;
-    race_manual_ring_cap = ms;
-    if (race_rung >= 0) {
-        printf("video: ring cap %d ms stored (Race Mode owns it until off)\n", ms);
+    link_fallback_manual_ring_cap = ms;
+    if (link_fallback_rung >= 0) {
+        printf("video: ring cap %d ms stored (Link Fallback owns it until off)\n", ms);
         return;
     }
     ring_cap_apply(ms);
@@ -199,66 +199,66 @@ void video_byte_cap_window_take(bytecap_window *out) {
     bytecap_win_reset(&byte_cap_win);
     pthread_mutex_unlock(&byte_cap_win_mtx);
 }
-int video_race_rung(void) { return race_rung; }
-int video_race_trim(void) { return race_trim_permille; }
-int video_race_focus(void) { return race_rung >= 1; }
+int video_link_fallback_rung(void) { return link_fallback_rung; }
+int video_link_fallback_trim(void) { return link_fallback_trim_permille; }
+int video_link_fallback_focus(void) { return link_fallback_rung >= 1; }
 
-static void race_restore(const char *why) {
-    if (race_rung < 0) return;
-    race_rung = -1;
-    race_failsafe = 0;
-    race_trim_permille = 1000;
-    race_guard_state.trim_permille = 1000;
-    ring_cap_apply(race_manual_ring_cap);
-    radio_race_off();
+static void link_fallback_restore(const char *why) {
+    if (link_fallback_rung < 0) return;
+    link_fallback_rung = -1;
+    link_fallback_failsafe = 0;
+    link_fallback_trim_permille = 1000;
+    link_fallback_guard_state.trim_permille = 1000;
+    ring_cap_apply(link_fallback_manual_ring_cap);
+    radio_link_fallback_off();
     roi_update(1);
-    printf("video: race mode off (%s) - manual ring cap %d ms, profile and share restored\n",
-           why, race_manual_ring_cap);
+    printf("video: link fallback mode off (%s) - manual ring cap %d ms, profile and share restored\n",
+           why, link_fallback_manual_ring_cap);
 }
-void video_race_set(int rung) {
-    if (rung == 0xff) { race_restore("ground off"); return; }
+void video_link_fallback_set(int rung) {
+    if (rung == 0xff) { link_fallback_restore("ground off"); return; }
     if (rung < 0 || rung > 2) {
-        printf("video: race rung %d refused (0/1/2, 0xff off)\n", rung);
+        printf("video: link fallback rung %d refused (0/1/2, 0xff off)\n", rung);
         return;
     }
-    race_last_refresh_ms = mono_ms();
-    const int changed = rung != race_rung || race_failsafe;
-    const int old_rung = race_rung;
-    race_rung = rung;
-    race_failsafe = 0;
+    link_fallback_last_refresh_ms = mono_ms();
+    const int changed = rung != link_fallback_rung || link_fallback_failsafe;
+    const int old_rung = link_fallback_rung;
+    link_fallback_rung = rung;
+    link_fallback_failsafe = 0;
     if (!changed) return;   // 1 Hz refresh: no re-apply, no log
-    // Carry guard trim across up-steps (run 37, race.h).
-    race_trim_permille = race_guard_carry_trim(old_rung, rung, race_trim_permille);
-    race_guard_state.trim_permille = race_trim_permille;
-    race_guard_state.last_step_ms = 0;
-    ring_cap_apply(race_rungs[rung].ring_cap_ms);
-    radio_race_rung(rung);
+    // Carry guard trim across up-steps (run 37, link_fallback.h).
+    link_fallback_trim_permille = link_fallback_guard_carry_trim(old_rung, rung, link_fallback_trim_permille);
+    link_fallback_guard_state.trim_permille = link_fallback_trim_permille;
+    link_fallback_guard_state.last_step_ms = 0;
+    ring_cap_apply(link_fallback_rungs[rung].ring_cap_ms);
+    radio_link_fallback_rung(rung);
     roi_update(1);   // focus QP now, not at the next bitrate change
-    printf("video: race R%d (share %d permille, resend cap %d/off %d, ring cap %d ms, focus %s)\n",
-           rung, race_rungs[rung].share_permille, race_rungs[rung].retx_cap_frames,
-           race_rungs[rung].retx_off_frames, race_rungs[rung].ring_cap_ms,
-           race_rungs[rung].focus_qp ? "on" : "manual");
+    printf("video: link fallback R%d (share %d permille, resend cap %d/off %d, ring cap %d ms, focus %s)\n",
+           rung, link_fallback_rungs[rung].share_permille, link_fallback_rungs[rung].retx_cap_frames,
+           link_fallback_rungs[rung].retx_off_frames, link_fallback_rungs[rung].ring_cap_ms,
+           link_fallback_rungs[rung].focus_qp ? "on" : "manual");
 }
 // Expiry + guard, from ring_cap_poll (the read thread, per slice;
-// race forces Ring Cap 8 so the poll runs while race is on).
-static void race_poll(int64_t head_age_us, int depth) {
-    if (race_rung < 0) return;
+// Link Fallback forces Ring Cap 8 so the poll runs while it is on).
+static void link_fallback_poll(int64_t head_age_us, int depth) {
+    if (link_fallback_rung < 0) return;
     const uint64_t now = mono_ms();
-    if (!race_failsafe && now - race_last_refresh_ms > 5000) {
-        race_failsafe = 1;
-        race_rung = 2;
-        ring_cap_apply(race_rungs[2].ring_cap_ms);
-        radio_race_rung(2);
+    if (!link_fallback_failsafe && now - link_fallback_last_refresh_ms > 5000) {
+        link_fallback_failsafe = 1;
+        link_fallback_rung = 2;
+        ring_cap_apply(link_fallback_rungs[2].ring_cap_ms);
+        radio_link_fallback_rung(2);
         roi_update(1);
-        puts("video: race refresh silent 5 s - R2 fail-safe until off/link loss");
+        puts("video: link fallback refresh silent 5 s - R2 fail-safe until off/link loss");
     }
     int busy = 0, fresh = 0;
     radio_retx_snapshot(&busy, &fresh);
-    const int trim = race_guard_eval(&race_guard_state, head_age_us, depth,
+    const int trim = link_fallback_guard_eval(&link_fallback_guard_state, head_age_us, depth,
                                      busy, fresh, now);
-    if (trim != race_trim_permille) {
-        race_trim_permille = trim;
-        printf("video: race guard trim %d permille (head %.1f ms, depth %d, retx busy %d)\n",
+    if (trim != link_fallback_trim_permille) {
+        link_fallback_trim_permille = trim;
+        printf("video: link fallback guard trim %d permille (head %.1f ms, depth %d, retx busy %d)\n",
                trim, head_age_us > 0 ? head_age_us / 1000.0 : 0.0, depth, busy);
     }
 }
@@ -287,7 +287,7 @@ static void ring_cap_poll(void) {
     uint64_t head_t = 0;
     int64_t head_age = ring_head_t_got(&head_t) && now > head_t
                            ? (int64_t)(now - head_t) : -1;
-    race_poll(head_age, ring_count());
+    link_fallback_poll(head_age, ring_count());
     int chip = chip_bytes;
     uint64_t chip_age = chip >= 0 && now - chip_sample_us < 50000
                             ? ringcap_chip_age_us(chip, radio_tgt_bitrate(), fps) : 0;
@@ -1035,7 +1035,7 @@ void video_link(int up) {
         // resumes the state it holds.
         __atomic_and_fetch(&busy, ~BUSY_RING_CAP, __ATOMIC_RELAXED);
     }
-    if (!up) race_restore("link loss");
+    if (!up) link_fallback_restore("link loss");
     // Strips only for the ground that asked (KA_CMD_STRIPS): whatever ground
     // the link finds next asks again (video_strips_link).
     video_strips_link(up);

@@ -19,7 +19,7 @@ int main(void) {
     test_power();
     test_standby();
     test_ringcap();
-    test_race();
+    test_link_fallback();
     test_early_frac();
     test_hts_poke();
     test_qreorder();
