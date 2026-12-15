@@ -22,7 +22,7 @@ void test_reserved(void) {
     CHECK(reserved_standard(0x56, loop_on, 2) == 1);
     CHECK(reserved_standard(0x58, zero2, 2) == 1);
     CHECK(reserved_standard(0x59, zero2, 2) == 1);
-    CHECK(reserved_standard(0x5a, zero2, 2) == 1);
+    CHECK(reserved_standard(0x5a, zero2, 2) == -1); // overlap live run102
     CHECK(reserved_standard(0x5b, zero2, 2) == 1);
     // A u32-shaped send still lands the value in the first byte.
     const uint8_t zero5[] = { 0, 0, 0, 0, 0 };
@@ -46,7 +46,7 @@ void test_reserved(void) {
     CHECK(reserved_standard(0x56, zero2, 2) == 0);   // loop filter OFF is nonstandard
     CHECK(reserved_standard(0x58, two2, 2) == 0);
     CHECK(reserved_standard(0x59, two2, 2) == 0);
-    CHECK(reserved_standard(0x5a, one2, 2) == 0);
+    CHECK(reserved_standard(0x5a, one2, 2) == -1);
     CHECK(reserved_standard(0x5b, two2, 2) == 0);
     // Truncated sends are not standard either.
     CHECK(reserved_standard(0x55, zero2, 1) == 0);

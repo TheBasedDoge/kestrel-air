@@ -19,7 +19,6 @@
 //   0x56 loop filter           standard 1 ON, the vendor default (u8)
 //   0x58 strip geom            standard 0 CURRENT 5/4/4/4 (u8)
 //   0x59 search prune          standard 0 CURRENT, vendor search (u8)
-//   0x5a strip overlap         standard 0 = 16 rows (u8)
 //   0x5b chroma QP             standard 0 CURRENT (u8)
 //
 // Standard geometry/encoder state these guard: 4 strips 5/4/4/4,

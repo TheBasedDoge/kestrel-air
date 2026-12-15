@@ -258,7 +258,7 @@ void dispatch(const uint8_t *p, int len) {
         id == KA_CMD_CODEC_CLOCK || id == KA_CMD_BITRATE_SHARE ||
         id == KA_CMD_HTS_POKE ||
         id == KA_CMD_QUEUE_REORDER || id == KA_CMD_PREDICT ||
-        id == KA_CMD_BYTE_CAP || reserved_standard(id, p, len) >= 0)
+        id == KA_CMD_BYTE_CAP || id == 0x5a || reserved_standard(id, p, len) >= 0)
         video_strips_kestrel_ground();
     // Reserved pruned codes (ground/reserved.h): the standard value
     // is accepted as a no-op, anything else refused loudly once a

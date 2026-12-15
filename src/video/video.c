@@ -168,8 +168,8 @@ void video_set_byte_cap(int profile) {
     if (profile != byte_cap_profile)
         printf("video: byte cap %s (avg half capacity, peak cap 90%% frame, predictive)\n",
                profile == 2 ? "HARD" : profile == 1 ? "SOFT" : "off");
+    if (profile != byte_cap_profile) { byte_cap_pic_bytes = 0; byte_cap_spills = byte_cap_pics = 0; byte_cap_scale_permille = 1000; }
     byte_cap_profile = profile;
-    if (!profile) byte_cap_scale_permille = 1000;
 }
 int video_byte_cap(void) { return byte_cap_profile; }
 int video_byte_cap_scale(void) { return byte_cap_scale_permille; }
@@ -498,7 +498,7 @@ static void *read_thread(void *arg) {
                 cnt = 1;
             }
         } else if (want < cur) {
-            set_venc_bitrate(0, (int)(radio_tgt_bitrate() * 0.7), 4);
+            set_venc_bitrate(0, video_byte_cap() ? want : (int)(want * 0.7), 4); // bytecap: no 0.7 undershoot under SOFT floor
             cnt = 0;
         } else {
             roi_update(1);
@@ -638,7 +638,7 @@ static void *read_thread(void *arg) {
         // every strip's bytes to the picture's total. SHADOW
         // only; OFF takes no snapshot and applies no scale -
         // there is no scale input to apply it to in this build.
-        if (byte_cap_profile && strip_idx >= 0) {
+        if (byte_cap_profile) { // whole-picture too: scale never stale
             if (strip_idx == 0) {
                 uint64_t head_t = 0;
                 const int64_t head_age =
