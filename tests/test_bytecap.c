@@ -7,6 +7,22 @@ void test_bytecap(void) {
     // Profile clamp: OFF/SHADOW only, actuation cannot be reached.
     CHECK(bytecap_clamp(-1) == 0 && bytecap_clamp(0) == 0);
     CHECK(bytecap_clamp(1) == 1 && bytecap_clamp(2) == 2 && bytecap_clamp(9) == 0);
+    // Generated domain header (src/setting_domains_air.h, from
+    // the gnd descriptor; regen diff gate is gen_setting_domains.py
+    // --check in kestrel-gnd): six domains, identity-else-0, wire
+    // codes golden-pinned, ground-only rows carry no sky cmd.
+    CHECK(KA_SETTING_BYTE_CAP_COUNT == 3 && KA_SETTING_STRIP_OVERLAP_COUNT == 3 &&
+          KA_SETTING_E2E_TS_COUNT == 3 && KA_SETTING_QUEUE_REORDER_COUNT == 2 &&
+          KA_SETTING_PREDICT_MCS_COUNT == 2 && KA_SETTING_DECODE_DEFER_COUNT == 2);
+    CHECK(KA_SETTING_BYTE_CAP_SKY_CMD == 0x5e && KA_SETTING_STRIP_OVERLAP_SKY_CMD == 0x5a &&
+          KA_SETTING_QUEUE_REORDER_SKY_CMD == 0x5c && KA_SETTING_PREDICT_MCS_SKY_CMD == 0x5d &&
+          KA_SETTING_E2E_TS_SKY_CMD == -1 && KA_SETTING_DECODE_DEFER_SKY_CMD == -1);
+    CHECK(ka_setting_strip_overlap_coerce(2) == 2 && ka_setting_strip_overlap_coerce(9) == 0 &&
+          ka_setting_e2e_ts_coerce(2) == 2 && ka_setting_queue_reorder_coerce(2) == 0 &&
+          ka_setting_predict_mcs_coerce(1) == 1 && ka_setting_decode_defer_coerce(-1) == 0);
+    CHECK(!strcmp(ka_setting_byte_cap_labels[1], "SOFT") &&
+          !strcmp(ka_setting_byte_cap_capability, "bytecap") &&
+          ka_setting_e2e_ts_capability == 0);
     CHECK(bytecap_frame_cap_bytes(40000, 60) == 74999);
     CHECK(bytecap_peak_scale(75000, 75000, 2) == 1000);
     CHECK(bytecap_peak_scale(150000, 75000, 1) == 700);

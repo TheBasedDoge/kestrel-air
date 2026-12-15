@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "setting_domains_air.h"  // generated domain (gnd descriptor)
 
 #define BYTECAP_OFF    0
 #define BYTECAP_SOFT   1   // quality floor: max 30% cut, bounded spill
@@ -35,10 +36,16 @@
 #define BYTECAP_CELLS  6   // knee {2,4,6} ms x floor {500,700}
 #define BYTECAP_HEADLINE 3 // knee 4 ms, floor 700 (cell order below)
 
+_Static_assert(BYTECAP_OFF == 0 && BYTECAP_SOFT == 1 && BYTECAP_HARD == 2 &&
+               KA_SETTING_BYTE_CAP_COUNT == 3 &&
+               KA_SETTING_BYTE_CAP_DEFAULT == BYTECAP_OFF &&
+               KA_SETTING_BYTE_CAP_SKY_CMD == 0x5e,
+               "bytecap defines drifted from generated domain");
 static inline int bytecap_clamp(int profile) {
     // Identity-or-0 (run103 adversarial): out-of-domain garbage
-    // normalizes to OFF, never HARD.
-    return (profile >= 0 && profile <= 2) ? profile : BYTECAP_OFF;
+    // normalizes to OFF, never HARD. Domain from the generated
+    // header (single source: gnd setting_descriptors.hpp).
+    return ka_setting_byte_cap_coerce(profile);
 }
 // Run102 two mechanisms (Alex): (1) average bitrate held at
 // half current link capacity (radio_tgt_bitrate), (2) peak
