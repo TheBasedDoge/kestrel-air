@@ -201,7 +201,7 @@ static void send_info(void) {
                             * it snapshots strip 0's queue state.
                             * Starts OFF; SHADOW is log-only, no
                             * bitrate scale applied. */
-                           "bytecap=1\n"
+                           "bytecap=1\nstripoverlap=1\n"
 #endif
                            ,
                            KA_VERSION, os, radio, u.release, stock,

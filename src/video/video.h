@@ -36,6 +36,7 @@ void video_set_predict(int profile); // KA_CMD_PREDICT: predictive MCS shadow
 // unit only records the profile for its log context - no bitrate scale, no
 // MCS cap, nothing actuated in this build. Above 1 clamps to SHADOW.
 int  video_predict(void);
+void video_set_strip_overlap(int rows); // 16/8/0 run102
 void video_set_byte_cap(int profile); // KA_CMD_BYTE_CAP: queue-aware byte cap
 // shadow (0 OFF, the default, today exactly; 1 SHADOW log-only would-be scale
 // grid at strip 0's ring-put, no bitrate scale applied; above 1 clamps to

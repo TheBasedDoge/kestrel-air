@@ -75,7 +75,8 @@ static unsigned enc_w, crop_x;
 // is predicted from beyond and nothing deblocked across - the faint line two
 // strips made there. Stock hides its seam the same way (2 x 16 rows).
 static unsigned strip_ov;
-static volatile int strips_wanted;       // asked for (KA_CMD_STRIPS), from the next channel
+static volatile int strips_wanted;
+static volatile int overlap_wanted = 16; // run102 16/8/0       // asked for (KA_CMD_STRIPS), from the next channel
 static void video_strips_lapse(void);    // a link where no ground asked for them: whole pictures
 static unsigned held[BUFFERS];           // bit k: strip k's encoder has the camera buffer
 static unsigned out_strip;               // the strip taken from its encoder next
@@ -646,7 +647,7 @@ int venc_create(int kbps) {
 		nstrips = strips_wanted > 1 ? strips_wanted : 1;
 		if (nstrips > strips_max()) nstrips = strips_max();
 		if ((unsigned)nstrips > rows) nstrips = (int)rows;
-		strip_ov = nstrips > 1 ? 16 : 0;
+		strip_ov = nstrips > 1 ? (unsigned)overlap_wanted : 0;
 		unsigned y = 0;
 		for (int k = 0; k < nstrips; k++) {
 			const unsigned r = rows / (unsigned)nstrips +
@@ -1130,6 +1131,16 @@ void video_enable_idr(int on) {
 // first info after its own link-up, up to ~5 s in.
 static volatile int strips_unasked, strips_kestrel;
 static volatile uint64_t strips_lapse_at;
+void video_set_strip_overlap(int rows) {
+    rows = rows==8?8:rows==0?0:16;
+    pthread_mutex_lock(&venc_mtx);
+    if (rows != overlap_wanted) {
+        printf("video: strip overlap %d rows asked (was %d)\n", rows, overlap_wanted);
+        overlap_wanted = rows;
+        if (venc_running) venc_recreate = 1;
+    }
+    pthread_mutex_unlock(&venc_mtx);
+}
 void video_set_strips(int n) {
     // The mode's own most (4): an ask above it is
     // clamped to the info's M, not a channel to remake at every ask.

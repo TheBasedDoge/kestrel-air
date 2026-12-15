@@ -620,11 +620,15 @@ static int radio_tgt_bitrate_raw(void) {
 // peak predictive scale on top. OFF: raw exactly.
 int radio_tgt_bitrate(void) {
     int kbps = radio_tgt_bitrate_raw();
-    if (!video_byte_cap() || !throughput) return kbps;
-    const int half = throughput / 2;
+    if (!video_byte_cap()) return kbps;
+    int eff = throughput;
+    if (radio_relay_mode() && relay_thr > 0 && relay_thr < eff) eff = relay_thr;
+    if (!eff) return 128; // cap on, capacity unknown: floor, never uncapped
+    const int half = eff / 2;
     if (kbps > half) kbps = half;
     kbps = kbps * video_byte_cap_scale() / 1000;
-    return kbps < 128 ? 128 : kbps;
+    const int floor_kbps = half < 128 ? (half > 32 ? half : 32) : 128;
+    return kbps < floor_kbps ? floor_kbps : kbps;
 }
 
 int radio_ringbuf_left(void) {

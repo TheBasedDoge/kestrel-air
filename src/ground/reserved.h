@@ -35,7 +35,7 @@ static inline int reserved_standard(int id, const uint8_t *p, int len) {
     case 0x47:  // s32 LE phase error: only 0 is standard
         return len >= 5 && !p[1] && !p[2] && !p[3] && !p[4];
     case 0x48: case 0x4d: case 0x4e: case 0x54: case 0x55:
-    case 0x58: case 0x59: case 0x5a: case 0x5b:
+    case 0x58: case 0x59: case 0x5b:
         return len >= 2 && p[1] == 0;
     case 0x56:  // loop filter ON is the standard
         return len >= 2 && p[1] == 1;

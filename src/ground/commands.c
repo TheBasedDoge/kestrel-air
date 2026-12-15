@@ -396,6 +396,7 @@ void dispatch(const uint8_t *p, int len) {
     // scale grid, no bitrate scale applied. Starts OFF; above 1
     // clamps to SHADOW.
     case KA_CMD_BYTE_CAP: if (len >= 2) video_set_byte_cap(p[1]); break;
+    case 0x5a: if (len >= 2) video_set_strip_overlap(p[1]==1?8:p[1]==2?0:16); break; // strip overlap profile 0=16 1=8 2=0
     // No flight logs on the air unit's flash any more, whatever the goggle's
     // Debug Info says (/tmp/air.log, in RAM, has the same output).
     case KA_CMD_LOGS:     break;
