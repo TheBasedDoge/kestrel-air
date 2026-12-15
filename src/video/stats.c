@@ -582,10 +582,13 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                     qsort(ts.bc_scale, ts.nbc_scale, sizeof(int), cmp_int);
                     s5 = tstat_pct_sorted(ts.bc_scale, ts.nbc_scale, 50);
                 }
-                printf("  bytecap shadow: pics %u eff-age p50 %.2f p95 %.2f p99 %.2f ms invalid-chip %u, "
+                unsigned bc_spills = 0, bc_pics_total = 0;
+                video_byte_cap_counts(&bc_spills, &bc_pics_total);
+                printf("  bytecap: spills %u/%u scale %d, shadow-grid:  pics %u eff-age p50 %.2f p95 %.2f p99 %.2f ms invalid-chip %u, "
                        "would-bind knee2/4/6xfloor500/700 %u/%u/%u/%u/%u/%u, "
                        "headline knee4/floor700 scale p5 %d bound-pic bytes p50 %.1f KB queue p95 %.2f ms (n=%d/%d), "
                        "stale-dropped-bound %u lost %u, cap %d race R%d tgt %d kbps mcs %d qreorder %d predict %d\n",
+                       bc_spills, bc_pics_total, video_byte_cap_scale(),
                        ts.bc_pics, e50, e95, e99, ts.bc_invalid,
                        ts.bc_bind[0], ts.bc_bind[1], ts.bc_bind[2],
                        ts.bc_bind[3], ts.bc_bind[4], ts.bc_bind[5],

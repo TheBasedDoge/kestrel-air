@@ -26,13 +26,36 @@
 #include <stdint.h>
 
 #define BYTECAP_OFF    0
-#define BYTECAP_SHADOW 1
+#define BYTECAP_SOFT   1   // quality floor: max 30% cut, bounded spill
+#define BYTECAP_HARD   2   // no quality floor: cap wins over quality
+#define BYTECAP_SHADOW 1   // legacy alias: stored SHADOW migrates to SOFT
 #define BYTECAP_CELLS  6   // knee {2,4,6} ms x floor {500,700}
 #define BYTECAP_HEADLINE 3 // knee 4 ms, floor 700 (cell order below)
 
-// Any profile above SHADOW reads as SHADOW in this build.
 static inline int bytecap_clamp(int profile) {
-    return profile <= 0 ? BYTECAP_OFF : BYTECAP_SHADOW;
+    return profile <= 0 ? BYTECAP_OFF
+         : profile >= 2 ? BYTECAP_HARD : BYTECAP_SOFT;
+}
+// Run102 two mechanisms (Alex): (1) average bitrate held at
+// half current link capacity (radio_tgt_bitrate), (2) peak
+// cap near full frame capacity: picture cap = 90% of frame
+// capacity bytes (throughput/fps), row-proportional per strip
+// by construction of the picture total. Predictive: last
+// picture's margin to cap scales next picture's target.
+// SOFT floor 700 permille = quality floor, bounded spill.
+// HARD floor 250 = no quality floor; prediction error may
+// still spill, counted loud, never claimed literal.
+static inline int bytecap_frame_cap_bytes(int capacity_kbps, int fps) {
+    if (capacity_kbps <= 0 || fps <= 0) return 0;
+    return (int)((int64_t)capacity_kbps * 125 / fps * 9 / 10);
+}
+static inline int bytecap_peak_scale(int last_bytes, int cap_bytes,
+                                     int profile) {
+    if (profile == BYTECAP_OFF || cap_bytes <= 0 ||
+        last_bytes <= cap_bytes) return 1000;
+    int scale = (int)((int64_t)cap_bytes * 1000 / last_bytes);
+    const int floor = profile == BYTECAP_HARD ? 250 : 700;
+    return scale < floor ? floor : scale;
 }
 
 // Cell order: knee-major, floor minor -

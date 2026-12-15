@@ -558,7 +558,7 @@ void radio_relay_update(const uint8_t *b, int n) {
 
 // The target bitrate: a share of the radio's throughput by MCS
 // (through a relay: of the weaker hop).
-int radio_tgt_bitrate(void) {
+static int radio_tgt_bitrate_raw(void) {
     static const struct { int thr, pct; } tab[] = {
         { -2, 35 }, { -1, 50 }, { 0, 70 }, { 3, 70 }, { 5, 70 }, { 6, 70 }, { 8, 70 }, { 10, 70 },
     };
@@ -613,6 +613,18 @@ int radio_tgt_bitrate(void) {
     // MCS 11 50.75); under it only the share of the link and the goggle's cap.
     // It was 20 without a goggle cap above that, from the 20 MHz days.
     return kbps > 40000 ? 40000 : kbps;
+}
+
+// Run102 byte cap mechanism 1+2: average at half current
+// link capacity (throughput varies with bandwidth/MCS/tier),
+// peak predictive scale on top. OFF: raw exactly.
+int radio_tgt_bitrate(void) {
+    int kbps = radio_tgt_bitrate_raw();
+    if (!video_byte_cap() || !throughput) return kbps;
+    const int half = throughput / 2;
+    if (kbps > half) kbps = half;
+    kbps = kbps * video_byte_cap_scale() / 1000;
+    return kbps < 128 ? 128 : kbps;
 }
 
 int radio_ringbuf_left(void) {

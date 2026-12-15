@@ -5,7 +5,12 @@
 void test_bytecap(void) {
     // Profile clamp: OFF/SHADOW only, actuation cannot be reached.
     CHECK(bytecap_clamp(-1) == 0 && bytecap_clamp(0) == 0);
-    CHECK(bytecap_clamp(1) == 1 && bytecap_clamp(2) == 1 && bytecap_clamp(9) == 1);
+    CHECK(bytecap_clamp(1) == 1 && bytecap_clamp(2) == 2 && bytecap_clamp(9) == 2);
+    CHECK(bytecap_frame_cap_bytes(40000, 60) == 74999);
+    CHECK(bytecap_peak_scale(75000, 75000, 2) == 1000);
+    CHECK(bytecap_peak_scale(150000, 75000, 1) == 700);
+    CHECK(bytecap_peak_scale(150000, 75000, 2) == 500);
+    CHECK(bytecap_peak_scale(1000000, 75000, 2) == 250);
 
     // Grid shape: knee {2,4,6} x floor {500,700}, headline 4/700.
     CHECK(BYTECAP_CELLS == 6 && BYTECAP_HEADLINE == 3);

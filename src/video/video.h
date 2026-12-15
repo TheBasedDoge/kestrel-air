@@ -40,7 +40,9 @@ void video_set_byte_cap(int profile); // KA_CMD_BYTE_CAP: queue-aware byte cap
 // shadow (0 OFF, the default, today exactly; 1 SHADOW log-only would-be scale
 // grid at strip 0's ring-put, no bitrate scale applied; above 1 clamps to
 // SHADOW - no actuation in this build); live
-int  video_byte_cap(void);    // the profile now, for the 5 s shadow line
+int  video_byte_cap(void);    // 0 OFF 1 SOFT 2 HARD
+int  video_byte_cap_scale(void);  // predictive peak scale permille
+void video_byte_cap_counts(unsigned *spills, unsigned *pics);
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

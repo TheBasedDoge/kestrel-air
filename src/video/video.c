@@ -159,15 +159,23 @@ int video_predict(void) { return predict_profile; }
 // no scale enters radio_tgt_bitrate() or set_venc_bitrate - and
 // a profile above SHADOW clamps to SHADOW, so actuation cannot
 // be reached from a ground that offers it early.
-static volatile int byte_cap_profile;   // 0 OFF, 1 SHADOW
+static volatile int byte_cap_profile;   // 0 OFF, 1 SOFT, 2 HARD
+static volatile int byte_cap_scale_permille = 1000;
+static volatile unsigned byte_cap_spills, byte_cap_pics;
+static uint32_t byte_cap_pic_bytes;
 void video_set_byte_cap(int profile) {
     profile = bytecap_clamp(profile);
     if (profile != byte_cap_profile)
-        printf("video: byte cap %s (shadow only, no scale applied)\n",
-               profile ? "SHADOW" : "off");
+        printf("video: byte cap %s (avg half capacity, peak cap 90%% frame, predictive)\n",
+               profile == 2 ? "HARD" : profile == 1 ? "SOFT" : "off");
     byte_cap_profile = profile;
+    if (!profile) byte_cap_scale_permille = 1000;
 }
 int video_byte_cap(void) { return byte_cap_profile; }
+int video_byte_cap_scale(void) { return byte_cap_scale_permille; }
+void video_byte_cap_counts(unsigned *spills, unsigned *pics) {
+    *spills = byte_cap_spills; *pics = byte_cap_pics;
+}
 int video_race_rung(void) { return race_rung; }
 int video_race_trim(void) { return race_trim_permille; }
 int video_race_focus(void) { return race_rung >= 1; }
@@ -649,6 +657,17 @@ static void *read_thread(void *arg) {
                 tstat_bytecap_snap(seq, eff_age, chip, ring_count());
             }
             tstat_bytecap_put(seq, HDR + EXT + plen + 4, f.frame_end);
+            byte_cap_pic_bytes += HDR + EXT + plen + 4;
+            if (f.frame_end) {
+                const int cap = bytecap_frame_cap_bytes(
+                    radio_throughput(), fps > 0 ? fps : venc_fps);
+                byte_cap_pics++;
+                if (cap > 0 && (int)byte_cap_pic_bytes > cap)
+                    byte_cap_spills++;
+                byte_cap_scale_permille = bytecap_peak_scale(
+                    (int)byte_cap_pic_bytes, cap, byte_cap_profile);
+                byte_cap_pic_bytes = 0;
+            }
         }
         ring_put(pkt, HDR + EXT + plen + 4, t_got, seq, strip_idx, f.type,
                  qr_opp_us, qr_chip);
