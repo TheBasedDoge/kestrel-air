@@ -163,18 +163,35 @@ static volatile int byte_cap_profile;   // 0 OFF, 1 SOFT, 2 HARD
 static volatile int byte_cap_scale_permille = 1000;
 static volatile unsigned byte_cap_spills, byte_cap_pics;
 static uint32_t byte_cap_pic_bytes;
+// 5 s effectiveness window (bytecap.h): fed per completed
+// picture in every mode, taken/reset by the stats print and
+// reset on a profile change so modes never mix in one line.
+static bytecap_window byte_cap_win = { .scale_min = 1000 };
+static pthread_mutex_t byte_cap_win_mtx = PTHREAD_MUTEX_INITIALIZER;
 void video_set_byte_cap(int profile) {
     profile = bytecap_clamp(profile);
     if (profile != byte_cap_profile)
         printf("video: byte cap %s (avg half capacity, peak cap 90%% frame, predictive)\n",
-               profile == 2 ? "HARD" : profile == 1 ? "SOFT" : "off");
-    if (profile != byte_cap_profile) { byte_cap_pic_bytes = 0; byte_cap_spills = byte_cap_pics = 0; byte_cap_scale_permille = 1000; }
+               profile ? bytecap_mode_name(profile) : "off");
+    if (profile != byte_cap_profile) {
+        byte_cap_pic_bytes = 0; byte_cap_spills = byte_cap_pics = 0;
+        byte_cap_scale_permille = 1000;
+        pthread_mutex_lock(&byte_cap_win_mtx);
+        bytecap_win_reset(&byte_cap_win);
+        pthread_mutex_unlock(&byte_cap_win_mtx);
+    }
     byte_cap_profile = profile;
 }
 int video_byte_cap(void) { return byte_cap_profile; }
 int video_byte_cap_scale(void) { return byte_cap_scale_permille; }
 void video_byte_cap_counts(unsigned *spills, unsigned *pics) {
     *spills = byte_cap_spills; *pics = byte_cap_pics;
+}
+void video_byte_cap_window_take(bytecap_window *out) {
+    pthread_mutex_lock(&byte_cap_win_mtx);
+    *out = byte_cap_win;
+    bytecap_win_reset(&byte_cap_win);
+    pthread_mutex_unlock(&byte_cap_win_mtx);
 }
 int video_race_rung(void) { return race_rung; }
 int video_race_trim(void) { return race_trim_permille; }
@@ -470,6 +487,7 @@ static void *read_thread(void *arg) {
             stash_len = 0;
             slice_idx = 0;        // ours: the new channel starts a new picture
             p_bytes = 0;
+            byte_cap_pic_bytes = 0;
             continue;
         }
 
@@ -638,8 +656,10 @@ static void *read_thread(void *arg) {
         // every strip's bytes to the picture's total. SHADOW
         // only; OFF takes no snapshot and applies no scale -
         // there is no scale input to apply it to in this build.
-        if (byte_cap_profile) { // whole-picture too: scale never stale
-            if (strip_idx == 0) {
+        { // whole-picture too: scale never stale. Picture bytes
+          // accumulate in every mode (OFF is the bytecap5s A/B
+          // baseline); the shadow snapshot stays profile-only.
+            if (byte_cap_profile && strip_idx == 0) {
                 uint64_t head_t = 0;
                 const int64_t head_age =
                     ring_head_t_got(&head_t) && t_got > head_t
@@ -656,16 +676,29 @@ static void *read_thread(void *arg) {
                     : -1;
                 tstat_bytecap_snap(seq, eff_age, chip, ring_count());
             }
-            tstat_bytecap_put(seq, HDR + EXT + plen + 4, f.frame_end);
+            if (byte_cap_profile)
+                tstat_bytecap_put(seq, HDR + EXT + plen + 4, f.frame_end);
             byte_cap_pic_bytes += HDR + EXT + plen + 4;
             if (f.frame_end) {
+                const int thr = radio_throughput();
                 const int cap = bytecap_frame_cap_bytes(
-                    radio_throughput(), fps > 0 ? fps : venc_fps);
+                    thr, fps > 0 ? fps : venc_fps);
                 byte_cap_pics++;
                 if (cap > 0 && (int)byte_cap_pic_bytes > cap)
                     byte_cap_spills++;
                 byte_cap_scale_permille = bytecap_peak_scale(
                     (int)byte_cap_pic_bytes, cap, byte_cap_profile);
+                bytecap_pic pic = {
+                    .pic_bytes = (int)byte_cap_pic_bytes,
+                    .frame_cap_bytes = cap,
+                    .scale_permille = byte_cap_scale_permille,
+                    .thr_kbps = thr,
+                };
+                radio_bytecap_rates(&pic.cap_kbps,
+                                    &pic.avg_pre_peak_kbps, &pic.tgt_kbps);
+                pthread_mutex_lock(&byte_cap_win_mtx);
+                bytecap_win_add(&byte_cap_win, byte_cap_profile, &pic);
+                pthread_mutex_unlock(&byte_cap_win_mtx);
                 byte_cap_pic_bytes = 0;
             }
         }

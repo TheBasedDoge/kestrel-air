@@ -2,6 +2,7 @@
 // local ring and the sender to the radio (see video.c).
 #pragma once
 #include <stdint.h>
+#include "video/bytecap.h"
 
 int  video_start(void);                  // the video read and send threads
 void video_stop(void);
@@ -44,6 +45,9 @@ void video_set_byte_cap(int profile); // KA_CMD_BYTE_CAP: queue-aware byte cap
 int  video_byte_cap(void);    // 0 OFF 1 SOFT 2 HARD
 int  video_byte_cap_scale(void);  // predictive peak scale permille
 void video_byte_cap_counts(unsigned *spills, unsigned *pics);
+// Take (copy + reset) the 5 s bytecap5s window: whole-picture
+// aggregates in every mode, OFF included (the A/B baseline).
+void video_byte_cap_window_take(bytecap_window *out);
 void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap, ms
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines

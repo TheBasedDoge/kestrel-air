@@ -601,6 +601,30 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
                 ts.bc_pics = ts.bc_invalid = ts.bc_stale_bound = ts.bc_lost = 0;
                 memset(ts.bc_bind, 0, sizeof(ts.bc_bind));
             }
+            // Byte Cap effectiveness (bytecap5s, always on):
+            // one parseable key=value line per 5 s window in
+            // every mode - OFF is the A/B baseline (scale 1000,
+            // no binds/floor hits, spills would-spill), SOFT/
+            // HARD judge from cap/avg/tgt means, pic bytes,
+            // spills, floor hits and binds alone. Window
+            // aggregates reset here (and on a profile change);
+            // scale_now/enc_cmd/ring/chip are at print time,
+            // ring/chip p95 over the window's samples (-1: none;
+            // depth/chip arrays were sorted above).
+            {
+                static bytecap_window bc_win;
+                char bc_line[512];
+                video_byte_cap_window_take(&bc_win);
+                bytecap_format_5s(bc_line, sizeof(bc_line),
+                                  video_byte_cap(),
+                                  (int)((end - ts.t0) / 1000),
+                                  video_tgt_fps(), &bc_win,
+                                  video_byte_cap_scale(), video_kbps(),
+                                  ts.ndepth ? tstat_pct_sorted(ts.depth, ts.ndepth, 950) : -1,
+                                  ts.ndepth ? ts.depth[ts.ndepth - 1] : -1,
+                                  ts.nchip ? tstat_pct_sorted(ts.chip, ts.nchip, 950) : -1);
+                printf("  %s\n", bc_line);
+            }
             // Packet-length counters (run 68, always on): the
             // 10,213-byte write cliff. Lengths are whole KA
             // packets (62 B overhead included). Gate: kill the

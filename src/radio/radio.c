@@ -618,17 +618,41 @@ static int radio_tgt_bitrate_raw(void) {
 // Run102 byte cap mechanism 1+2: average at half current
 // link capacity (throughput varies with bandwidth/MCS/tier),
 // peak predictive scale on top. OFF: raw exactly.
-int radio_tgt_bitrate(void) {
+// The same computation with its terms exposed for the 5 s
+// bytecap5s line (instrumentation only): cap_kbps is the
+// effective capacity (relay weaker hop included),
+// avg_pre_peak_kbps the target after the half-capacity clamp
+// and before the peak scale (OFF: the raw target; cap on with
+// capacity unknown: 0, the target floored at 128 as before),
+// tgt_kbps the target after the peak scale - exactly what
+// radio_tgt_bitrate() returns. Any pointer may be NULL.
+void radio_bytecap_rates(int *cap_kbps, int *avg_pre_peak_kbps,
+                         int *tgt_kbps) {
     int kbps = radio_tgt_bitrate_raw();
-    if (!video_byte_cap()) return kbps;
     int eff = throughput;
     if (radio_relay_mode() && relay_thr > 0 && relay_thr < eff) eff = relay_thr;
-    if (!eff) return 128; // cap on, capacity unknown: floor, never uncapped
-    const int half = eff / 2;
-    if (kbps > half) kbps = half;
-    kbps = kbps * video_byte_cap_scale() / 1000;
-    const int floor_kbps = half < 128 ? (half > 32 ? half : 32) : 128;
-    return kbps < floor_kbps ? floor_kbps : kbps;
+    int avg = kbps;
+    if (video_byte_cap()) {
+        if (!eff) { // cap on, capacity unknown: floor, never uncapped
+            avg = 0;
+            kbps = 128;
+        } else {
+            const int half = eff / 2;
+            if (kbps > half) kbps = half;
+            avg = kbps;
+            kbps = kbps * video_byte_cap_scale() / 1000;
+            const int floor_kbps = half < 128 ? (half > 32 ? half : 32) : 128;
+            if (kbps < floor_kbps) kbps = floor_kbps;
+        }
+    }
+    if (cap_kbps) *cap_kbps = eff;
+    if (avg_pre_peak_kbps) *avg_pre_peak_kbps = avg;
+    if (tgt_kbps) *tgt_kbps = kbps;
+}
+int radio_tgt_bitrate(void) {
+    int kbps;
+    radio_bytecap_rates(NULL, NULL, &kbps);
+    return kbps;
 }
 
 int radio_ringbuf_left(void) {

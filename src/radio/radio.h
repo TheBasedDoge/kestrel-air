@@ -25,6 +25,8 @@ int  radio_throughput(void);
 int  radio_reconnect_count(void);
 int  radio_retx_too_many(void);
 int  radio_tgt_bitrate(void);             // kbps
+void radio_bytecap_rates(int *cap_kbps, int *avg_pre_peak_kbps,
+                         int *tgt_kbps); // its terms, for bytecap5s
 int  radio_tx_dbm(void);                  // the TX power last applied, dBm (-1 before)
 int  radio_tx_cap_dbm(void);              // thermal cap in force, dBm (-1: none)
 int  radio_path_b(void);                  // second TX path last asked for (1 on, 0 standby)
