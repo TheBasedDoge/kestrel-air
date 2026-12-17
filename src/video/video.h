@@ -52,6 +52,14 @@ void video_set_ring_cap(int ms);   // KA_CMD_RING_CAP: the packet ring's age cap
 // (0: off, today's depth-only bound; else 4 or 8); live, from the next slice
 int  video_ring_cap_ms(void);      // the cap now, for the 5 s timing lines
 void video_link_fallback_set(int rung);     // KA_CMD_LINK_FALLBACK: rung 0/1/2, 0xff off (manual restored)
+// The one Link Fallback ownership mutex (F3, video/link_fallback.h
+// lf_own_*): serialises manual store+ownership check (slow lane)
+// against take/restore (urgent lane, link loss, fail-safe) for
+// both Ring Cap (video.c) and Link Profile (radio.c). Held only
+// for state stores and the cheap effective publish - never across
+// an ioctl/printf/roi_update, never in the packet-build path.
+void link_fallback_own_lock(void);
+void link_fallback_own_unlock(void);
 int  video_link_fallback_rung(void);        // the rung now, -1 off (5 s lines)
 int  video_link_fallback_trim(void);        // air-local guard trim, permille (1000 none)
 int  video_link_fallback_focus(void);       // Link Fallback forces focus QP (R1/R2)

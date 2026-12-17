@@ -217,15 +217,40 @@ void test_bytecap(void) {
 
     // Packet cliff (pktsize.h): 10,213 data bytes a write, KA
     // overhead 62, so the payload cliff is 10,151 slice bytes.
+    // Run114 echo first slice: extras 20, overhead 70, cliff
+    // 10,143 - a 10,144..10,151-byte first slice crosses only
+    // while the echo is on.
     CHECK(PKTSIZE_WRITE_MAX == 10213 && PKTSIZE_OVERHEAD == 62);
+    CHECK(PKTSIZE_OVERHEAD_ECHO == 70);
+    CHECK(pktsize_overhead_for_ext(12) == 62);
+    CHECK(pktsize_overhead_for_ext(20) == 70);
+    CHECK(pktsize_overhead_for_ext(13) == -1);
+    CHECK(pktsize_payload_cliff(62) == 10151);
+    CHECK(pktsize_payload_cliff(70) == 10143);
     CHECK(pktsize_writes(0) == 0 && pktsize_writes(-5) == 0);
     CHECK(pktsize_writes(1) == 1 && pktsize_writes(10213) == 1);
     CHECK(pktsize_writes(10214) == 2 && pktsize_writes(20426) == 2);
     CHECK(pktsize_writes(20427) == 3);
     CHECK(!pktsize_crosses(10151 + PKTSIZE_OVERHEAD));
     CHECK(pktsize_crosses(10152 + PKTSIZE_OVERHEAD));
+    CHECK(!pktsize_crosses(10143 + PKTSIZE_OVERHEAD_ECHO));
+    CHECK(pktsize_crosses(10144 + PKTSIZE_OVERHEAD_ECHO));
     CHECK(pktsize_tail_bytes(10213) == 0);
     CHECK(pktsize_tail_bytes(10300) == 87);
     CHECK(pktsize_tail_bytes(20426) == 10213);
     CHECK(pktsize_tail_bytes(20427) == 1);
+
+    // ByteCap accounting at ext 20 (video.c HDR+ext+plen+4): an
+    // echo picture's first slice prices 8 bytes more than the
+    // same slice at ext 12, and the picture total/scale earn on
+    // bytes actually sent.
+    {
+        bytecap_accum e;
+        bytecap_accum_init(&e);
+        const int hdr = 4 + 42;
+        bytecap_accum_add(&e, 7000, hdr + 20 + 10000 + 4);  // strip 0, echo
+        bytecap_accum_add(&e, 7000, hdr + 12 + 10000 + 4);  // strip 1
+        CHECK(bytecap_accum_finish(&e, 100000, 2) ==
+              2 * (hdr + 10000 + 4) + 20 + 12);
+    }
 }

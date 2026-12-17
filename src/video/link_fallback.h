@@ -76,6 +76,101 @@ static inline int retx_effective_cap(int profile, int override_cap,
     return profile < 0 ? -2 : -1;
 }
 
+// Manual-vs-Link-Fallback ownership (F3), one instance per owned
+// actuator: Ring Cap (video.c, manual ms vs the rung's 8 ms) and
+// Link Profile (radio.c, manual profile vs LOW LATENCY 0). The
+// manual store+ownership check (slow lane) races the urgent
+// restore/take (rx lane, link-loss event, fail-safe poll): without
+// serialisation both sides can read the other's old value (slow
+// stores manual=new, sees owned, stores only; restore clears
+// owned, reads manual=old, applies old - the new manual value is
+// lost until re-sent, and symmetrically a manual apply can land
+// after a take). Every transition below therefore runs under the
+// one ownership mutex (video.c link_fallback_own_lock, declared
+// in video/video.h), which is held only for these stores and the
+// cheap effective-value publish - never across an ioctl, printf
+// or roi_update, and never in the video packet-build path (the
+// read thread takes it only on a fail-safe transition, not per
+// slice). Under the mutex the race collapses to the two serial
+// orders, both ending at the newest manual value once restored;
+// tests/test_link_fallback.c drives both orders.
+typedef struct {
+    int owned;      // Link Fallback owns the actuator
+    int manual;     // the pilot's stored value, restored on off
+    int effective;  // what the actuator is asked to run now
+} lf_own_state;
+
+// Slow-lane manual store: always records the manual value; it
+// becomes effective only while Link Fallback does not own it.
+// Returns owned (1 = stored only, restore will apply it).
+static inline int lf_own_manual_store(lf_own_state *s, int manual) {
+    s->manual = manual;
+    if (!s->owned) s->effective = manual;
+    return s->owned;
+}
+
+// Link Fallback takes (or re-takes, rung change / fail-safe) the
+// actuator at its own value; the manual value is untouched.
+static inline void lf_own_take(lf_own_state *s, int owned_value) {
+    s->owned = 1;
+    s->effective = owned_value;
+}
+
+// Link Fallback off / link loss: the stored manual value - the
+// newest one, whichever side of the restore it was stored -
+// becomes effective again. Returns it.
+static inline int lf_own_restore(lf_own_state *s) {
+    s->owned = 0;
+    s->effective = s->manual;
+    return s->effective;
+}
+
+// Stale-apply identity (run114 verifier round2): the rung is
+// published under the ownership mutex (video.c set / fail-safe
+// poll / restore), the mutex is dropped, and only then does the
+// publisher call radio.c to apply the profile/resend wants - so
+// a publisher can stall between publish and apply while another
+// thread publishes and applies a newer rung. Timeline: the
+// fail-safe poll publishes R2 and stalls, rx publishes and
+// applies R0, then the poll's stale R2 apply lands its resend
+// cap while the published rung is R0, and the 1 Hz R0 refresh
+// (changed == false) never re-applied - retx stayed at R2's cap
+// under an R0 share/ring/focus indefinitely. The old guard was
+// sign-only (apply unless restored to off), which that timeline
+// passes. Now the radio apply runs only if the caller's rung is
+// still the published rung, checked under the same mutex the
+// publish took, so publish and check are serial. Identity is
+// enough (no generation counter): the radio wants are a pure
+// function of the rung (LOW LATENCY + the rung's resend cap,
+// manual untouched), so a stale caller whose rung was since
+// re-published would store identical wants, deduped to no-ops.
+// The restore path mirrors it: an off apply runs only while off
+// is still published, so a stalled restore cannot tear down a
+// fresh rung session's profile.
+static inline int lf_radio_rung_current(int caller_rung,
+                                        int published_rung) {
+    return caller_rung >= 0 && caller_rung <= 2 &&
+           caller_rung == published_rung;
+}
+static inline int lf_radio_off_current(int published_rung) {
+    return published_rung < 0;
+}
+
+// Refresh self-healing: the 1 Hz rung refresh re-applies the
+// radio wants (video.c), deduped on want in radio.c, so the
+// steady state costs a mutex and compares - no ioctl, no log.
+// A try (the ioctl) is owed when the want just changed, or when
+// want != applied and the bounded retry budget remains; past
+// the budget the give-up stands, so a refusing radio is not
+// retried at 1 Hz on the rx thread forever (the timer thread's
+// 2 s retry shares the same budget).
+#define LF_RADIO_TRY_MAX 10
+static inline int lf_radio_try_owed(int want_changed, int want,
+                                    int applied, int tries) {
+    return want_changed ||
+           (want != applied && tries < LF_RADIO_TRY_MAX);
+}
+
 // Air-local guard: reacts to queue pressure the ground's 100 ms
 // score cannot see yet (retx-busy + ring head age/depth), trimming
 // the share in steps. Rate-limited (one step per 500 ms: every trim

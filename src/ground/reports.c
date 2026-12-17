@@ -19,6 +19,7 @@
 #include "app/config.h"
 #include "app/state.h"
 #include "ground/ground.h"
+#include "ground/echo.h"
 #include "camera/image.h"
 #include "camera/pipeline.h"
 #include "common/clock.h"
@@ -181,6 +182,10 @@ static void send_info(void) {
                             * video path, both backends: always advertised.
                             * It starts off; only the ground's saved
                             * setting turns it on. */
+                           /* Strip-0 echo (KA_CMD_ECHO, run114): in the shared
+                            * video path, both units, always advertised.
+                            * Starts OFF; only the ground turns it on. */
+                           KA_ECHO_CAPABILITY
                            "ringcap=1\nbitrateshare=1\n"
                            /* Log stream (KA_CMD_LOGS/KA_MSG_LOG,
                             * wire v2): only where the supervisor
@@ -298,13 +303,38 @@ static void log_status(void) {
     status_ms = now_ms;
     radio_period r;
     radio_period_info(&r);
+    // Lane liveness (run114): depths/counters every second, so a
+    // stalled ACK writer or slow dispatch thread is population in
+    // the log, not silence. Heartbeats tick on a 1 s timed wait;
+    // stale past the bound is loud (dead thread, or for the slow
+    // lane one dispatch running long - SET_CHN_RES restarts).
+    ground_lane_snapshot lanes;
+    ground_lane_stats(&lanes);
     printf("status: armed=%d standby=%d tx=%ddBm cap=%ddBm pathb=%d tssi=%u/%u gain=%u/%u ofs=%d/%d mcs=%d thr=%dkbps"
-           " video=%d/%dkbps linked=%d batt=%umV getfail=%u sendfail=%u\n",
+           " video=%d/%dkbps linked=%d batt=%umV getfail=%u sendfail=%u"
+           " lanes ackq=%d ackdrop=%u ackfail=%u slowq=%d slowdone=%u slowdrop=%u supp=%u dedup=%u echo=%d\n",
            fc_flying(), shared.low_power ? 1 : 0, radio_tx_dbm(), radio_tx_cap_dbm(),
            radio_path_b(), r.tssi_a, r.tssi_b, r.gain_a, r.gain_b,
            r.ofs_a, r.ofs_b, radio_mcs(), radio_throughput(), video_kbps(), radio_tgt_bitrate(),
            radio_connected(), (unsigned)radio_batt_mv(), (unsigned)shared.venc_get_fail,
-           (unsigned)shared.vsend_fail);
+           (unsigned)shared.vsend_fail,
+           lanes.ack_depth, lanes.ack_dropped, lanes.ack_failed,
+           lanes.slow_depth, lanes.slow_done, lanes.slow_dropped,
+           lanes.suppressed, lanes.deduped, echo_is_on());
+    static uint64_t stall_log_ms;
+    const uint64_t ack_age = lanes.ack_hb_ms && now_ms > lanes.ack_hb_ms
+                                 ? now_ms - lanes.ack_hb_ms : 0;
+    const uint64_t slow_age = lanes.slow_hb_ms && now_ms > lanes.slow_hb_ms
+                                  ? now_ms - lanes.slow_hb_ms : 0;
+    if ((ack_age > 5000 || slow_age > 15000) &&
+        now_ms - stall_log_ms >= 5000) {
+        stall_log_ms = now_ms;
+        printf("ground: lane heartbeat stale - ack writer %llu ms (depth %d), "
+               "slow dispatch %llu ms (depth %d): dead thread or one long "
+               "dispatch; commanded may not be running\n",
+               (unsigned long long)ack_age, lanes.ack_depth,
+               (unsigned long long)slow_age, lanes.slow_depth);
+    }
 }
 
 static void send_period(void) {

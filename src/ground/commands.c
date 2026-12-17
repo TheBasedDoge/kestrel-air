@@ -18,6 +18,7 @@
 #include "app/state.h"
 #include "ground/ground.h"
 #include "ground/logstream.h"
+#include "ground/echo.h"
 #include "ground/reserved.h"
 #include "camera/image.h"
 #include "camera/pipeline.h"
@@ -260,7 +261,8 @@ void dispatch(const uint8_t *p, int len) {
         id == KA_CMD_CODEC_CLOCK || id == KA_CMD_BITRATE_SHARE ||
         id == KA_CMD_HTS_POKE ||
         id == KA_CMD_QUEUE_REORDER || id == KA_CMD_PREDICT ||
-        id == KA_CMD_BYTE_CAP || id == 0x5a || reserved_standard(id, p, len) >= 0)
+        id == KA_CMD_BYTE_CAP || id == KA_CMD_ECHO ||
+        id == 0x5a || reserved_standard(id, p, len) >= 0)
         video_strips_kestrel_ground();
     // Reserved pruned codes (ground/reserved.h): the standard value
     // is accepted as a no-op, anything else refused loudly once a
@@ -420,6 +422,23 @@ void dispatch(const uint8_t *p, int len) {
     // in and dispatch is inert - refused, nothing streams, no
     // capability advertised (C24; pruned means deleted, not a
     // dormant proof-only streamer behind a stock-shaped command).
+    // Strip-0 applied-state echo (u8 0/1, run114 shadow): starts
+    // OFF every air start, only the ground's command turns it on,
+    // and only where its info said echo=1. Garbage is refused
+    // loudly, state unchanged - never coerced on. Urgent lane
+    // (ground/lanes.h), not recordable: toggling it must not
+    // evict the last real command from the echo record.
+    case KA_CMD_ECHO:
+        if (len >= 2 && p[1] <= 1) {
+            if (echo_is_on() != p[1])
+                printf("ground: strip-0 echo %s (shadow, dispatch-completed proof)\n",
+                       p[1] ? "on" : "off");
+            echo_set_on(p[1]);
+        } else {
+            printf("ground: KA_CMD_ECHO refused (len %d, value %d; u8 0/1), state unchanged\n",
+                   len, len >= 2 ? p[1] : -1);
+        }
+        break;
     case KA_CMD_LOGS:
 #ifdef KA_PLATFORM_AR9311
         logstream_command(p, len);

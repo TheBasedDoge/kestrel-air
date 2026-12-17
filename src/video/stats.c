@@ -627,7 +627,7 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
             }
             // Packet-length counters (run 68, always on): the
             // 10,213-byte write cliff. Lengths are whole KA
-            // packets (62 B overhead included). Gate: kill the
+            // packets (62 B overhead included, 70 on an echo first slice). Gate: kill the
             // packet-cap branch if crossing <2% of strip packets
             // or the 2-write write-time p95 exceeds 1-write by
             // <0.3 ms; proceed to a byte-budget discussion only

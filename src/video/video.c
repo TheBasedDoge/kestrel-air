@@ -25,6 +25,8 @@
 #include "app/state.h"
 #include "radio/frameclock.h"
 #include "video/aptrack.h"
+#include "ground/echo.h"
+#include "ground/ground.h"
 #include "radio/radio.h"
 #include "kestrel_air.h"
 
@@ -47,7 +49,10 @@
 #include "app/settings.h"
 
 #define HDR (KA_PKT_START + KA_HDR_LEN)
-#define EXT KA_EXT_LEN
+// Extras length is per packet (run114 echo): KA_EXT_LEN, or
+// KA_EXT_LEN_ECHO on a picture's first slice while the echo is
+// on, decided in the read thread before stream_get and carried
+// in header byte KA_H_EXT_LEN for the send thread.
 #define PKT_MAX 0x80000
 
 int video_verbose;
@@ -101,27 +106,71 @@ static volatile uint64_t chip_sample_us;
 // the R2-equivalent fail-safe (never R0, never full manual) until
 // an explicit off, a fresh rung, or link loss.
 static volatile int link_fallback_rung = -1;
-static volatile int link_fallback_manual_ring_cap;
 static volatile uint64_t link_fallback_last_refresh_ms;
 static volatile int link_fallback_failsafe;
 static link_fallback_guard link_fallback_guard_state;
 static volatile int link_fallback_trim_permille = 1000;
 
-static void ring_cap_apply(int ms) {
-    if (ms != ring_cap_ms) {
-        if (ms) printf("video: ring cap %d ms\n", ms);
-        else puts("video: ring cap off");
-    }
-    ring_cap_ms = ms;
+// The one Link Fallback ownership mutex (F3, video/link_fallback.h
+// lf_own_*): serialises the slow lane's manual store+ownership
+// check against the urgent lane's take/restore, for Ring Cap here
+// and Link Profile in radio.c - unserialised, both sides could
+// read the other's old value and the newest manual value was
+// lost. Held only for state stores and the cheap effective
+// publish (ring_cap_ms / lp_want / echo mirror): never across an
+// ioctl, printf or roi_update, and never in the packet-build
+// path - the read thread takes it only on a fail-safe transition
+// in link_fallback_poll, not per slice. Getters stay volatile
+// reads. Lock order: nothing else is taken while holding it.
+static pthread_mutex_t lf_own_mtx = PTHREAD_MUTEX_INITIALIZER;
+void link_fallback_own_lock(void) { pthread_mutex_lock(&lf_own_mtx); }
+void link_fallback_own_unlock(void) { pthread_mutex_unlock(&lf_own_mtx); }
+// Ring Cap ownership: manual vs the rung's 8 ms; ring_cap_ms
+// mirrors effective for the lock-free readers.
+static lf_own_state ring_own = { 0, 0, 0 };
+
+// Echo state mirrors (run114): Link Fallback rung+failsafe and
+// Byte Cap profile+scale each packed in one atomic word, updated
+// at every existing write site of the underlying vars (helpers
+// below), so the read thread samples a consistent pair at packet
+// build with atomic loads only - no mutex/printf/cfg in the video
+// path, write_mtx never taken here. If a future write site skips
+// its publish, the echo state lags that change until the next
+// publish; the sites are greppable by the var names.
+static volatile uint32_t lf_echo_packed = 3;         // rung code (3 off) | failsafe<<2
+static volatile uint32_t bytecap_echo_packed = 1000u << 2;  // profile | scale<<2
+static void lf_echo_publish(void) {
+    int r = link_fallback_rung;
+    uint32_t code = r >= 0 && r <= 2 ? (uint32_t)r : 3;
+    __atomic_store_n(&lf_echo_packed,
+                     code | (link_fallback_failsafe ? 4u : 0u),
+                     __ATOMIC_RELEASE);
+}
+
+// Publish ring_own.effective to the lock-free mirror; caller
+// holds lf_own_mtx. Returns the previous mirror value so the
+// caller can log the change after unlocking (no printf under
+// the mutex).
+static int ring_cap_publish_locked(void) {
+    const int was = ring_cap_ms;
+    ring_cap_ms = ring_own.effective;
+    return was;
+}
+static void ring_cap_log(int was, int ms) {
+    if (ms == was) return;
+    if (ms) printf("video: ring cap %d ms\n", ms);
+    else puts("video: ring cap off");
 }
 void video_set_ring_cap(int ms) {
     ms = ms <= 0 ? 0 : ms > 25 ? 25 : ms;
-    link_fallback_manual_ring_cap = ms;
-    if (link_fallback_rung >= 0) {
+    link_fallback_own_lock();
+    const int owned = lf_own_manual_store(&ring_own, ms);
+    const int was = ring_cap_publish_locked();
+    link_fallback_own_unlock();
+    if (owned)
         printf("video: ring cap %d ms stored (Link Fallback owns it until off)\n", ms);
-        return;
-    }
-    ring_cap_apply(ms);
+    else
+        ring_cap_log(was, ms);
 }
 int video_ring_cap_ms(void) { return ring_cap_ms; }
 
@@ -172,6 +221,12 @@ static bytecap_accum byte_cap_accum = { .scale_permille = 1000 };
 // picture in every mode, taken/reset by the stats print and
 // reset on a profile change so modes never mix in one line.
 static bytecap_window byte_cap_win = { .scale_min = 1000 };
+static void bytecap_echo_publish(void) {
+    __atomic_store_n(&bytecap_echo_packed,
+                     (uint32_t)(byte_cap_profile & 3) |
+                         (uint32_t)(byte_cap_scale_permille & 0x3ff) << 2,
+                     __ATOMIC_RELEASE);
+}
 static pthread_mutex_t byte_cap_win_mtx = PTHREAD_MUTEX_INITIALIZER;
 void video_set_byte_cap(int profile) {
     profile = bytecap_clamp(profile);
@@ -187,6 +242,7 @@ void video_set_byte_cap(int profile) {
         pthread_mutex_unlock(&byte_cap_win_mtx);
     }
     byte_cap_profile = profile;
+    bytecap_echo_publish();
 }
 int video_byte_cap(void) { return byte_cap_profile; }
 int video_byte_cap_scale(void) { return byte_cap_scale_permille; }
@@ -204,16 +260,28 @@ int video_link_fallback_trim(void) { return link_fallback_trim_permille; }
 int video_link_fallback_focus(void) { return link_fallback_rung >= 1; }
 
 static void link_fallback_restore(const char *why) {
-    if (link_fallback_rung < 0) return;
+    // Ownership transition under lf_own_mtx (F3): rung/failsafe,
+    // echo mirror, trim and the manual ring-cap restore are one
+    // serial step against a slow-lane manual store; the radio
+    // profile restore, roi and logs run after unlocking.
+    link_fallback_own_lock();
+    if (link_fallback_rung < 0) {
+        link_fallback_own_unlock();
+        return;
+    }
     link_fallback_rung = -1;
     link_fallback_failsafe = 0;
+    lf_echo_publish();
     link_fallback_trim_permille = 1000;
     link_fallback_guard_state.trim_permille = 1000;
-    ring_cap_apply(link_fallback_manual_ring_cap);
+    const int manual = lf_own_restore(&ring_own);
+    const int was = ring_cap_publish_locked();
+    link_fallback_own_unlock();
+    ring_cap_log(was, manual);
     radio_link_fallback_off();
     roi_update(1);
     printf("video: link fallback mode off (%s) - manual ring cap %d ms, profile and share restored\n",
-           why, link_fallback_manual_ring_cap);
+           why, manual);
 }
 void video_link_fallback_set(int rung) {
     if (rung == 0xff) { link_fallback_restore("ground off"); return; }
@@ -221,17 +289,38 @@ void video_link_fallback_set(int rung) {
         printf("video: link fallback rung %d refused (0/1/2, 0xff off)\n", rung);
         return;
     }
+    // Take/refresh under lf_own_mtx (F3), as restore: a slow-lane
+    // manual store either lands before the take (stored, rung cap
+    // effective) or after it (stored only), never applies over it.
+    link_fallback_own_lock();
     link_fallback_last_refresh_ms = mono_ms();
     const int changed = rung != link_fallback_rung || link_fallback_failsafe;
     const int old_rung = link_fallback_rung;
     link_fallback_rung = rung;
     link_fallback_failsafe = 0;
-    if (!changed) return;   // 1 Hz refresh: no re-apply, no log
-    // Carry guard trim across up-steps (run 37, link_fallback.h).
-    link_fallback_trim_permille = link_fallback_guard_carry_trim(old_rung, rung, link_fallback_trim_permille);
-    link_fallback_guard_state.trim_permille = link_fallback_trim_permille;
-    link_fallback_guard_state.last_step_ms = 0;
-    ring_cap_apply(link_fallback_rungs[rung].ring_cap_ms);
+    lf_echo_publish();
+    int was = ring_cap_ms;
+    if (changed) {
+        // Carry guard trim across up-steps (run 37, link_fallback.h).
+        link_fallback_trim_permille = link_fallback_guard_carry_trim(old_rung, rung, link_fallback_trim_permille);
+        link_fallback_guard_state.trim_permille = link_fallback_trim_permille;
+        link_fallback_guard_state.last_step_ms = 0;
+        lf_own_take(&ring_own, link_fallback_rungs[rung].ring_cap_ms);
+        was = ring_cap_publish_locked();
+    }
+    link_fallback_own_unlock();
+    if (!changed) {
+        // 1 Hz refresh: re-apply the radio wants only (no ring,
+        // roi or log). Deduped on want in radio.c, so the steady
+        // state is a mutex and compares; a want/applied
+        // divergence (a dropped stale apply, a refused ioctl
+        // inside its retry budget) heals here instead of waiting
+        // for the next rung change that may never come - the
+        // stale-rung timeline in link_fallback.h.
+        radio_link_fallback_rung(rung);
+        return;
+    }
+    ring_cap_log(was, link_fallback_rungs[rung].ring_cap_ms);
     radio_link_fallback_rung(rung);
     roi_update(1);   // focus QP now, not at the next bitrate change
     printf("video: link fallback R%d (share %d permille, resend cap %d/off %d, ring cap %d ms, focus %s)\n",
@@ -241,16 +330,31 @@ void video_link_fallback_set(int rung) {
 }
 // Expiry + guard, from ring_cap_poll (the read thread, per slice;
 // Link Fallback forces Ring Cap 8 so the poll runs while it is on).
+// The per-slice path is lock-free volatile reads; lf_own_mtx is
+// taken only on the fail-safe transition itself (F3), never at
+// packet build.
 static void link_fallback_poll(int64_t head_age_us, int depth) {
     if (link_fallback_rung < 0) return;
     const uint64_t now = mono_ms();
     if (!link_fallback_failsafe && now - link_fallback_last_refresh_ms > 5000) {
-        link_fallback_failsafe = 1;
-        link_fallback_rung = 2;
-        ring_cap_apply(link_fallback_rungs[2].ring_cap_ms);
-        radio_link_fallback_rung(2);
-        roi_update(1);
-        puts("video: link fallback refresh silent 5 s - R2 fail-safe until off/link loss");
+        link_fallback_own_lock();
+        const int take = link_fallback_rung >= 0 && !link_fallback_failsafe &&
+                         now - link_fallback_last_refresh_ms > 5000;
+        int was = ring_cap_ms;
+        if (take) {
+            link_fallback_failsafe = 1;
+            link_fallback_rung = 2;
+            lf_echo_publish();
+            lf_own_take(&ring_own, link_fallback_rungs[2].ring_cap_ms);
+            was = ring_cap_publish_locked();
+        }
+        link_fallback_own_unlock();
+        if (take) {
+            ring_cap_log(was, link_fallback_rungs[2].ring_cap_ms);
+            radio_link_fallback_rung(2);
+            roi_update(1);
+            puts("video: link fallback refresh silent 5 s - R2 fail-safe until off/link loss");
+        }
     }
     int busy = 0, fresh = 0;
     radio_retx_snapshot(&busy, &fresh);
@@ -498,6 +602,7 @@ static void *read_thread(void *arg) {
             // scale must not price the new channel (L14).
             bytecap_accum_reset(&byte_cap_accum);
             byte_cap_scale_permille = byte_cap_accum.scale_permille;
+            bytecap_echo_publish();
             continue;
         }
 
@@ -539,12 +644,23 @@ static void *read_thread(void *arg) {
         if (!pkt && !(pkt = ring_reserve(PKT_MAX))) { usleep(2000); continue; }
         cache_monitor();
         vframe f = {0};
-        uint8_t *payload = pkt + HDR + EXT;
+        // Echo (run114): this packet's extras length, decided
+        // before stream_get from slice_idx + echo_on - the payload
+        // offset moves with it, so it cannot be decided after the
+        // slice lands. First slice of each picture (slice_idx 0,
+        // strip or whole-picture) carries ECHO,XOR,TOTAL at ext
+        // 20 while on; everything else, and everything while off,
+        // is ext 12 byte-identical to before. pkt may be retained
+        // across a failed get / parameter-set stash: slice_idx is
+        // unchanged then and the payload region is rewritten, so
+        // an echo toggle in between stays consistent.
+        const int ext = echo_ext_len(slice_idx, echo_is_on());
+        uint8_t *payload = pkt + HDR + ext;
         // While Ring Cap holds the input paused, wake often to re-evaluate
         // the resume: at the usual 50 ms the ring could sit drained with
         // the encoder still stopped. Unpaused (and always, cap off) the
         // wait is today's 50 ms.
-        int r = stream_get(payload + stash_len, PKT_MAX - HDR - EXT - 4 - stash_len, &f,
+        int r = stream_get(payload + stash_len, PKT_MAX - HDR - ext - 4 - stash_len, &f,
                            ringcap.paused ? 2 : 50);
         uint64_t t_got = mono_us();
         if (r < 1) {
@@ -575,12 +691,12 @@ static void *read_thread(void *arg) {
         // Ours: after the picture's last slice, the IMU samples as SEI NAL
         // units. plen is what goes on the radio; len stays the video's own.
         uint32_t plen = len;
-        if (f.frame_end && imu_dev && len + 512 < PKT_MAX - HDR - EXT - 4)
-            plen += imu_sei(payload + len, PKT_MAX - HDR - EXT - 4 - len, f.pts, seq);
+        if (f.frame_end && imu_dev && len + 512 < PKT_MAX - HDR - (uint32_t)ext - 4)
+            plen += imu_sei(payload + len, PKT_MAX - HDR - ext - 4 - len, f.pts, seq);
 
         uint32_t now = raw_ms();
         uint8_t *h = pkt + 4;
-        memset(pkt, 0, HDR + EXT);
+        memset(pkt, 0, HDR + ext);
         h[KA_H_TYPE] = (uint8_t)f.type;
         memcpy(h + KA_H_LEN, &plen, 4);
         h[KA_H_FPS] = (uint8_t)fps;
@@ -604,7 +720,7 @@ static void *read_thread(void *arg) {
         }
         memcpy(h + KA_H_RADIO_MS, &rt, 4);
         h[KA_H_CAP_MS] = (uint8_t)(now - (uint32_t)(f.pts / 1000));
-        h[KA_H_EXT_LEN] = EXT;
+        h[KA_H_EXT_LEN] = (uint8_t)ext;
         h[KA_H_SLICE] = (uint8_t)(slice_idx & KA_SLICE_INDEX) | (f.strip ? KA_SLICE_STRIP : 0);
         if (f.strip) h[KA_H_STRIP_OV] = (uint8_t)f.strip_ov;
         if (!f.frame_end) {
@@ -632,6 +748,22 @@ static void *read_thread(void *arg) {
         }
         uint32_t x = ka_xor32(payload, plen);
         uint8_t *e = pkt + HDR;
+        if (ext == KA_EXT_LEN_ECHO) {
+            // Sampled at packet build, atomic loads only: the
+            // dispatch-completed record (echo.h) and the packed
+            // Link Fallback / Byte Cap mirrors. ECHO first, then
+            // XOR, then the zero TOTAL slot the send thread fills.
+            const uint64_t record = echo_record_load();
+            const uint32_t lf = __atomic_load_n(&lf_echo_packed,
+                                                __ATOMIC_ACQUIRE);
+            const uint32_t bc = __atomic_load_n(&bytecap_echo_packed,
+                                                __ATOMIC_ACQUIRE);
+            const uint16_t state = echo_state_pack(
+                (int)(bc >> 2), (lf & 3) == 3 ? -1 : (int)(lf & 3),
+                (lf & 4) != 0, (int)(bc & 3), echo_record_valid(record));
+            echo_tlv_build(e, record, state);
+            e += KA_ECHO_TLV_LEN;
+        }
         e[0] = 6; e[1] = KA_EXT_XOR;
         memcpy(e + 2, &x, 4);
         // Queue Reorder shadow (run 66): at strip 0/1 put, snapshot
@@ -692,10 +824,17 @@ static void *read_thread(void *arg) {
                     : -1;
                 tstat_bytecap_snap(seq, eff_age, chip, ring_count());
             }
+            // Peak accounting prices the whole packet, echo
+            // extras included (HDR+ext+plen+4): an echo picture
+            // earns its scale on bytes actually sent. The
+            // average half-capacity cap in radio_tgt_bitrate
+            // subtracts no overhead, so the echo's 8 B/picture
+            // spills past the average cap into resend headroom -
+            // labelled here, no new subtraction (run114).
             if (byte_cap_profile)
-                tstat_bytecap_put(seq, HDR + EXT + plen + 4, f.frame_end);
+                tstat_bytecap_put(seq, HDR + ext + plen + 4, f.frame_end);
             if (bytecap_accum_add(&byte_cap_accum, f.pts,
-                                  HDR + EXT + plen + 4)) {
+                                  HDR + ext + plen + 4)) {
                 pthread_mutex_lock(&byte_cap_win_mtx);
                 byte_cap_win.carry_drops++;
                 pthread_mutex_unlock(&byte_cap_win_mtx);
@@ -707,6 +846,7 @@ static void *read_thread(void *arg) {
                 const int pic_bytes = bytecap_accum_finish(
                     &byte_cap_accum, cap, byte_cap_profile);
                 byte_cap_scale_permille = byte_cap_accum.scale_permille;
+                bytecap_echo_publish();
                 byte_cap_pics++;
                 if (cap > 0 && pic_bytes > cap)
                     byte_cap_spills++;
@@ -723,7 +863,7 @@ static void *read_thread(void *arg) {
                 pthread_mutex_unlock(&byte_cap_win_mtx);
             }
         }
-        ring_put(pkt, HDR + EXT + plen + 4, t_got, seq, strip_idx, f.type,
+        ring_put(pkt, HDR + ext + plen + 4, t_got, seq, strip_idx, f.type,
                  qr_opp_us, qr_chip);
         pkt = NULL;
 
@@ -810,6 +950,25 @@ static void *send_thread(void *arg) {
         uint8_t *h = p + 4;
         uint32_t len;
         memcpy(&len, h + 4, 4);
+        // Extras length from header byte 31, as the read thread
+        // decided it (run114): 12, or 20 with the echo TLV. Any
+        // other value is corruption - drop the packet loud
+        // rather than send a mis-framed slice.
+        const int ext = h[KA_H_EXT_LEN];
+        if (ext != KA_EXT_LEN && ext != KA_EXT_LEN_ECHO) {
+            static volatile unsigned bad_ext_drops;
+            unsigned n = __atomic_add_fetch(&bad_ext_drops, 1,
+                                            __ATOMIC_RELAXED);
+            static uint64_t last_bad_ext_log;
+            uint64_t now_us = mono_us();
+            if (now_us - last_bad_ext_log >= 1000000) {
+                last_bad_ext_log = now_us;
+                printf("video: packet extras length %d invalid (12/20), "
+                       "dropped (%u total)\n", ext, n);
+            }
+            ring_release();
+            continue;
+        }
 
         // Ring Cap's backstop (video/ringcap.h): a head slice over 25 ms
         // old drops its whole picture by sequence number, the slices of it
@@ -921,11 +1080,11 @@ static void *send_thread(void *arg) {
         }
 
         // Stock's framing: the byte count since link-up, the checksum, the trailer.
-        uint32_t total = len + 50 + EXT;
+        uint32_t total = len + 50 + (uint32_t)ext;
         radio_total_video_send += total;
         uint32_t t = radio_total_video_send;
         uint8_t *e = p + HDR;
-        for (int o = 0; o < EXT; o += e[o]) {
+        for (int o = 0; o < ext; o += e[o]) {
             if (e[o] == 0) {
                 e[o] = 6; e[o + 1] = KA_EXT_TOTAL;
                 memcpy(e + o + 2, &t, 4);
@@ -935,14 +1094,14 @@ static void *send_thread(void *arg) {
         p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 1;
         h[KA_H_MAGIC] = 0x80;
         h[KA_H_SUM] = ka_hdr_sum(h);
-        uint8_t *tr = p + HDR + EXT + len;
+        uint8_t *tr = p + HDR + ext + len;
         tr[0] = 0xee; tr[1] = 0x29; tr[2] = 0x55; tr[3] = 0x9f;
         uint64_t t_start = mono_us();
         int sent = video_send_window() > 1 ? stream_send_async(p, total) : stream_send(p, total);
         last_write_us = mono_us() - t_start;
         if (sent != (int)total) shared.vsend_fail++;
         if (dump_fd >= 0 && sent == (int)total && dump_left >= len) {
-            if (write(dump_fd, p + HDR + EXT, len) == (ssize_t)len) dump_left -= len;
+            if (write(dump_fd, p + HDR + ext, len) == (ssize_t)len) dump_left -= len;
             else dump_left = 0;
             if (!dump_left) { close(dump_fd); dump_fd = -1; puts("video: KA_DUMP full"); }
         }
@@ -1027,6 +1186,12 @@ static void *drop_thread(void *arg) {
 }
 
 void video_link(int up) {
+    // Every link edge invalidates the suppression cache's
+    // generation (ground/lanes.h): state may lapse/restore across
+    // a flap, so the next same-value re-assert must dispatch.
+    // Both edges: an entry completed while down must not eat the
+    // first re-assert on the new link either.
+    ground_link_event();
     if (up) __atomic_and_fetch(&busy, ~4, __ATOMIC_RELAXED);
     else {
         __atomic_or_fetch(&busy, 4, __ATOMIC_RELAXED);

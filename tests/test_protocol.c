@@ -27,12 +27,21 @@ void test_protocol(void) {
     // The layout adds up: the last header byte is the last offset.
     CHECK(KA_H_DEPTH == KA_HDR_LEN - 1);
     CHECK(KA_PKT_OVERHEAD == 62);
+    // Run114 echo: first-slice extras 20 (ECHO,XOR,TOTAL), packet
+    // overhead 70; KA_CMD_ECHO takes 0x5f, past Byte Cap's 0x5e.
+    CHECK(KA_EXT_LEN == 12 && KA_EXT_LEN_ECHO == 20);
+    CHECK(KA_PKT_OVERHEAD_ECHO == 70 && KA_ECHO_TLV_LEN == 8);
+    CHECK(KA_EXT_ECHO == 0x03 && KA_EXT_XOR == 0x02 && KA_EXT_TOTAL == 0x01);
+    CHECK(KA_CMD_ECHO == 0x5f);
+    CHECK(strcmp(KA_ECHO_CAPABILITY, "echo=1\n") == 0);
 
     // Our ground commands: one each, none reused (0x50/0x51 are the
-    // air's KA_MSG_INFO/FRAME). Byte Cap (0x5e) is the last; the
-    // next one takes 0x5f. The pruned codes (0x47, 0x48, 0x4b, 0x4d,
-    // 0x4e, 0x4f, 0x54-0x56, 0x58-0x5b) are reserved, never reused:
-    // no defines exist for them (ground/reserved.h).
+    // air's KA_MSG_INFO/FRAME). Echo (0x5f) is the last; the next
+    // one takes 0x60's neighbour past KA_MSG_LOG, audited then.
+    // The pruned codes (0x47, 0x48, 0x4b, 0x4d, 0x4e, 0x4f,
+    // 0x54-0x56, 0x58, 0x59, 0x5b) are reserved, never reused: no
+    // defines exist for them (ground/reserved.h). 0x57 HTS poke
+    // and 0x5a strip overlap are live, not reserved.
     CHECK(KA_CMD_MAX_KBPS == 0x40 && KA_CMD_MAX_BW == 0x41 && KA_CMD_LOGS == 0x42 &&
           KA_CMD_MAX_EXP == 0x43 && KA_CMD_STRIPS == 0x44 && KA_CMD_ANTIFLICKER == 0x45 &&
           KA_CMD_EARLY_STRIP_FRAC == 0x46 && KA_CMD_RING_CAP == 0x49 &&

@@ -53,7 +53,8 @@
 // those, and asks for one of them in place of another), run (a number new
 // each time kestrel-air starts: a ground sends its settings again when it
 // changes), logstream=1 (it streams its log on KA_CMD_LOGS, KA_MSG_LOG
-// below). A key may be missing; a ground that does not know one skips it.
+// below), echo=1 (it takes KA_CMD_ECHO: the strip-0 applied-state
+// echo TLV below, off at every air start). A key may be missing; a ground that does not know one skips it.
 #define KA_MSG_INFO 0x50
 // The radio's TDD frame on the radio clock, once a second while known
 // (radio/frameclock.c): u8 a generation (new each time the frame's edges are
@@ -177,10 +178,11 @@
 // Reserved, never reused (run 97 prune; ground/reserved.h): 0x47
 // genlock, 0x48 TDD phase, 0x4b camera lock, 0x4d binning filter,
 // 0x4e binned 544, 0x4f debug540, 0x54 RDO skip, 0x55 strip shape,
-// 0x56 loop filter, 0x58 strip geom, 0x59 search prune, 0x5a strip
-// overlap, 0x5b chroma QP. Deleted air-side: nothing actuates, no
-// info key advertises them. A ground that still sends one gets its
-// standard value accepted as a no-op and anything else refused.
+// 0x56 loop filter, 0x58 strip geom, 0x59 search prune, 0x5b chroma
+// QP. Deleted air-side: nothing actuates, no info key advertises
+// them. A ground that still sends one gets its standard value
+// accepted as a no-op and anything else refused. (0x57 HTS poke and
+// 0x5a strip overlap are live commands below, not reserved.)
 #define KA_CMD_RING_CAP 0x49   // u32 LE: Ring Cap, the age bound on the air unit's packet
                                // ring in ms (0: off, the default and today's depth-only
                                // bound; else 4 or 8). Past the cap the encoder's input
@@ -307,6 +309,22 @@
                                // bytecap=1 in its info. 0x5e
                                // is the next free command
                                // after Predictive MCS's 0x5d.
+#define KA_CMD_ECHO 0x5f // u8 0/1: the strip-0 applied-state echo
+                               // (run114, shadow): while on, the first
+                               // slice of each picture (slice index 0,
+                               // strip or whole) carries extras of 20
+                               // bytes - ECHO, XOR, TOTAL in that
+                               // order - else extras stay 12, byte-
+                               // identical to before. Starts OFF at
+                               // every air start; an air unit that
+                               // takes it says echo=1 in its info.
+                               // Shadow only: it changes no control
+                               // behaviour, it proves per picture what
+                               // dispatch completed (below) and what
+                               // Link Fallback / Byte Cap state ran.
+                               // 0x5f is the next free command (0x40..
+                               // 0x5e are taken or reserved).
+#define KA_ECHO_CAPABILITY "echo=1\n"
 #define KA_CMD_BITRATE_SHARE 0x53 // u32 LE permille: VIDEO > Bitrate
                                // Share, the A/B test setting (run 44).
                                // 0 = CURRENT (the default: today's
@@ -326,12 +344,15 @@
                                // KA_MSG_INFO/FRAME).
 
 // ---- the video packet ----------------------------------------------------------
-// 00 00 00 01 | header (42) | extras (12) | slice | ee 29 55 9f
+// 00 00 00 01 | header (42) | extras (12, or 20 on a picture's first
+// slice while KA_CMD_ECHO is on) | slice | ee 29 55 9f
 #define KA_PKT_START    4
 #define KA_HDR_LEN      42
-#define KA_EXT_LEN      12
+#define KA_EXT_LEN      12   // extras without the echo: XOR, TOTAL
+#define KA_EXT_LEN_ECHO 20  // first slice, echo on: ECHO, XOR, TOTAL
 #define KA_TRAILER_LEN  4
 #define KA_PKT_OVERHEAD (KA_PKT_START + KA_HDR_LEN + KA_EXT_LEN + KA_TRAILER_LEN)
+#define KA_PKT_OVERHEAD_ECHO (KA_PKT_START + KA_HDR_LEN + KA_EXT_LEN_ECHO + KA_TRAILER_LEN)
 
 // Header byte offsets (from the header's first byte, after the start code).
 #define KA_H_MAGIC    0    // 0x80
@@ -351,7 +372,7 @@
 #define KA_H_PTS      18   // u64 LE: capture time, us (MPP clock, CLOCK_MONOTONIC)
 #define KA_H_RADIO_MS 26   // u32 LE: the radio clock, ms (with KA_FEAT_APCLOCK: at encoder out)
 #define KA_H_CAP_MS   30   // ms from capture to the packet being built
-#define KA_H_EXT_LEN  31   // KA_EXT_LEN
+#define KA_H_EXT_LEN  31   // the extras' length: KA_EXT_LEN, or KA_EXT_LEN_ECHO
 #define KA_H_SLICE    32   // slice index | KA_SLICE_MORE | KA_SLICE_LAST | KA_SLICE_STRIP
 #define KA_H_TAG      33   // ours: KA_TAG
 #define KA_H_SET_FPS  34   // the configured frame rate
@@ -370,9 +391,25 @@
 // that asked for strips (KA_CMD_STRIPS).
 #define KA_SLICE_STRIP 0x80
 
-// The extras: 06 02 <XOR32 of the slice>, 06 01 <bytes sent since link-up>.
+// The extras, TLVs [len incl. these 2] [id] [data]: without the echo
+// 06 02 <XOR32 of the slice>, 06 01 <bytes sent since link-up>; with
+// it, on the first slice only, the 8-byte ECHO TLV first (a ground
+// walking TLVs must meet it before XOR), then XOR and TOTAL as above.
+// ECHO data: seq u8, cmd u8, hash16 LE, state u16 LE - the last
+// recordable command whose dispatch completed this air start (KA
+// commands 0x40..0x5e except KA_CMD_LOGS and KA_CMD_LINK_FALLBACK;
+// dispatch-completed, not actuated: a handler that defers work has
+// only been entered and returned from), its frame's seq, and a hash
+// of cmd||payload as received (ground/echo.h). State: bits 0..9 the
+// Byte Cap scale minus 250 (scale clamped 250..1000 permille), bits
+// 10..11 the Link Fallback rung (0/1/2, 3 off), bit 12 its fail-safe
+// active, bits 13..14 the Byte Cap profile (0/1/2), bit 15 valid: a
+// recordable dispatch has completed; while clear seq/cmd/hash are 0
+// and only the state bits mean anything.
 #define KA_EXT_XOR   0x02
 #define KA_EXT_TOTAL 0x01
+#define KA_EXT_ECHO  0x03
+#define KA_ECHO_TLV_LEN 8
 
 // The extras' checksum of the slice: XOR of its little-endian u32 words, then
 // of the bytes left over.

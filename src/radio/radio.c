@@ -159,7 +159,7 @@ static void lp_try(void) {
         } else {
             printf("radio: link profile %d not taken by the air radio (rc %d, reply %u bytes %u/%u), try %d%s\n",
                    want, r, got, reply[0], reply[1], lp_tries,
-                   lp_tries >= 10 ? " - given up, the downlink stays as it was" : "");
+                   lp_tries >= LF_RADIO_TRY_MAX ? " - given up, the downlink stays as it was" : "");
         }
     }
     __atomic_store_n(&lp_busy, 0, __ATOMIC_RELEASE);
@@ -168,24 +168,33 @@ static void lp_try(void) {
 // Link Fallback owns the profile while active: the manual selection is
 // stored and restored on Link Fallback off; the 1 Hz rung refresh must not
 // reset lp_tries, so every apply below is deduped on want.
-static volatile int lp_manual = 1, link_fallback_lp_active;
-static void lp_want_set(int profile) {
-    if (lp_want == profile) return;
-    lp_want = profile;
+// Ownership transitions run under the one lf_own mutex (F3,
+// video/link_fallback.h lf_own_*), shared with Ring Cap: the slow
+// lane's manual store+ownership check is serial against the
+// urgent take/restore, so the newest manual profile is never
+// lost. Only the want publish happens under the mutex; lp_try's
+// ioctl runs after unlocking. lp_want stays -1 (nothing asked
+// yet, radio on its config BALANCED) until the first publish.
+static lf_own_state lp_own = { 0, 1, 1 };
+// Caller holds the ownership mutex. 1: lp_try owed after unlock.
+static int lp_publish_locked(void) {
+    if (lp_want == lp_own.effective) return 0;
+    lp_want = lp_own.effective;
     lp_tries = 0;
-    lp_try();
+    return 1;
 }
 void radio_set_link_profile(int profile) {
     if (profile < 0 || profile > 2) {
         printf("radio: link profile %d refused (0 low latency, 1 balanced, 2 quality)\n", profile);
         return;
     }
-    lp_manual = profile;
-    if (link_fallback_lp_active) {
+    link_fallback_own_lock();
+    const int owned = lf_own_manual_store(&lp_own, profile);
+    const int try_it = lp_publish_locked();
+    link_fallback_own_unlock();
+    if (owned)
         printf("radio: link profile %d stored (Link Fallback owns it until off)\n", profile);
-        return;
-    }
-    lp_want_set(profile);
+    if (try_it) lp_try();
 }
 
 // Link Fallback's resend cap (Open8030 request 0x0c5a003a, direct
@@ -215,29 +224,75 @@ static void rtx_try(void) {
         } else {
             printf("radio: link fallback resend cap not taken (rc %d, reply %u bytes), try %d%s\n",
                    r, got, rtx_tries,
-                   rtx_tries >= 10 ? " - given up, the cap stays as it was" : "");
+                   rtx_tries >= LF_RADIO_TRY_MAX ? " - given up, the cap stays as it was" : "");
         }
     }
     __atomic_store_n(&rtx_busy, 0, __ATOMIC_RELEASE);
 }
-static void rtx_want_set(int cap, int off) {
-    if (rtx_want_cap == cap && rtx_want_off == off) return;
+// Caller holds the ownership mutex (F3): the resend-cap want is
+// stored in the same serial step as the profile take/restore, so
+// rung/off can never publish a torn pair. 1: rtx_try owed after
+// unlocking (its ioctl never runs under the mutex).
+static int rtx_want_store_locked(int cap, int off) {
+    if (rtx_want_cap == cap && rtx_want_off == off) return 0;
     rtx_want_cap = cap;
     rtx_want_off = off;
     rtx_tries = 0;
-    rtx_try();
+    return 1;
 }
 void radio_link_fallback_rung(int rung) {
     if (rung < 0 || rung > 2) return;
-    link_fallback_lp_active = 1;
-    lp_want_set(0);   // LOW LATENCY at every rung
-    rtx_want_set(link_fallback_rungs[rung].retx_cap_frames, link_fallback_rungs[rung].retx_off_frames);
+    link_fallback_own_lock();
+    // Rung identity, checked under the mutex the caller
+    // published under (link_fallback.h lf_radio_rung_current):
+    // a publisher that stalled between publish and this apply
+    // while a newer rung was published and applied is stale and
+    // stores nothing - the sign-only check this replaces let a
+    // stalled fail-safe R2 apply land its resend cap over a
+    // live R0. Also the 1 Hz refresh's re-apply path: wants are
+    // deduped, and a try is owed on a want change or while
+    // want != applied inside the retry budget (self-healing;
+    // steady state is compares only, no ioctl under the mutex).
+    if (!lf_radio_rung_current(rung, video_link_fallback_rung())) {
+        link_fallback_own_unlock();
+        return;
+    }
+    lf_own_take(&lp_own, 0);   // LOW LATENCY at every rung
+    const int lp_try_it = lf_radio_try_owed(lp_publish_locked(),
+                                            lp_want, lp_applied,
+                                            lp_tries);
+    const int rtx_try_it = lf_radio_try_owed(
+        rtx_want_store_locked(link_fallback_rungs[rung].retx_cap_frames,
+                              link_fallback_rungs[rung].retx_off_frames),
+        rtx_want_cap, rtx_applied_cap, rtx_tries);
+    link_fallback_own_unlock();
+    if (lp_try_it) lp_try();
+    if (rtx_try_it) rtx_try();
 }
 void radio_link_fallback_off(void) {
-    if (!link_fallback_lp_active && rtx_want_cap == -2) return;
-    link_fallback_lp_active = 0;
-    rtx_want_set(-1, 0);          // clear override: profile cap stands
-    lp_want_set(lp_manual);       // the pilot's profile back
+    link_fallback_own_lock();
+    // Mirror identity check: restore published off under this
+    // mutex before calling here; if a fresh rung has since been
+    // published, that session owns the profile and this restore
+    // is stale. Same try-owed rule as the rung path.
+    if (!lf_radio_off_current(video_link_fallback_rung())) {
+        link_fallback_own_unlock();
+        return;
+    }
+    if (!lp_own.owned && rtx_want_cap == -2) {
+        link_fallback_own_unlock();
+        return;
+    }
+    lf_own_restore(&lp_own);      // the pilot's profile back
+    const int lp_try_it = lf_radio_try_owed(lp_publish_locked(),
+                                            lp_want, lp_applied,
+                                            lp_tries);
+    const int rtx_try_it = lf_radio_try_owed(
+        rtx_want_store_locked(-1, 0),
+        rtx_want_cap, rtx_applied_cap, rtx_tries);
+    link_fallback_own_unlock();
+    if (rtx_try_it) rtx_try();    // clear override: profile cap stands
+    if (lp_try_it) lp_try();
 }
 void radio_retx_snapshot(int *busy, int *flag_fresh) {
     *busy = retx_busy;
@@ -509,9 +564,9 @@ static void *timer_thread(void *arg) {
         if (retx_flag == 1 && t - retx_flag_ts >= 40) retx_flag = 0;
         if (busy_latched == 1 && t - t_ratio >= 40) busy_latched = 0;
         // A Link Profile the radio did not take yet: again every 2 s.
-        if (lp_want >= 0 && lp_want != lp_applied && lp_tries < 10 && t - lp_last_try >= 2000)
+        if (lp_want >= 0 && lp_want != lp_applied && lp_tries < LF_RADIO_TRY_MAX && t - lp_last_try >= 2000)
             lp_try();
-        if (rtx_want_cap != -2 && rtx_want_cap != rtx_applied_cap && rtx_tries < 10 &&
+        if (rtx_want_cap != -2 && rtx_want_cap != rtx_applied_cap && rtx_tries < LF_RADIO_TRY_MAX &&
             t - rtx_last_try >= 2000)
             rtx_try();
         lp_stats(t);

@@ -34,3 +34,5 @@ void test_bus_watch(void);
 void test_config(void);
 void test_dbg(void);
 void test_logstream(void);
+void test_echo(void);
+void test_lanes(void);

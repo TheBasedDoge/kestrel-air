@@ -56,7 +56,7 @@ int  radio_bitrate_share(void);            // the requested share permille, 0 = 
 void radio_bandwidth_request(int gear);   // video link TX bandwidth, 0..5 = 1.25..40 MHz (sky cmd 0x24)
 void radio_set_max_bw(int mhz);           // the goggle's cap on the video link bandwidth, 20 or 40 MHz (sky cmd 0x41)
 void radio_set_link_profile(int profile);
-void radio_link_fallback_rung(int rung);    // Link Fallback: LOW LATENCY + the rung's resend cap (deduped)
+void radio_link_fallback_rung(int rung);    // Link Fallback: LOW LATENCY + the rung's resend cap (deduped, stale-rung-safe, refresh re-apply)
 void radio_link_fallback_off(void);         // Link Fallback off: manual profile back, resend override cleared
 void radio_retx_snapshot(int *busy, int *flag_fresh);  // non-destructive, for the link fallback guard // the goggle's Link Profile (0 low latency, 1 balanced,
                                           // 2 quality) on this unit's Open8030 radio (sky cmd 0x4a):

@@ -18,7 +18,24 @@
 // KA packet overhead around the slice: start 4 + header 42 +
 // extras 12 + trailer 4 (protocol/kestrel_air.h KA_PKT_OVERHEAD).
 // The payload cliff is therefore 10213 - 62 = 10151 slice bytes.
+// With the run114 strip-0 echo the first slice's extras are 20,
+// overhead 70, cliff 10143: a first slice of 10144..10151 bytes
+// crosses only while the echo is on.
 #define PKTSIZE_OVERHEAD 62
+#define PKTSIZE_OVERHEAD_ECHO 70
+
+// Overhead for an extras length (12/20); -1 for anything else
+// (the send thread drops those packets, video.c).
+static inline int pktsize_overhead_for_ext(int ext_len) {
+    return ext_len == 12 ? PKTSIZE_OVERHEAD
+         : ext_len == 20 ? PKTSIZE_OVERHEAD_ECHO : -1;
+}
+
+// Largest slice payload that still pays one write at this
+// overhead: 10151 at 62, 10143 at 70.
+static inline int pktsize_payload_cliff(int overhead) {
+    return PKTSIZE_WRITE_MAX - overhead;
+}
 
 // Writes a packet of total bytes pays, at WRITE_MAX a write.
 // A zero/negative length pays none (never sent).

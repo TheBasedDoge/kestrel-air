@@ -32,6 +32,8 @@ int main(void) {
     test_config();
     test_dbg();
     test_logstream();
+    test_echo();
+    test_lanes();
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
 }
