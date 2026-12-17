@@ -31,6 +31,7 @@ int main(void) {
     test_bus_watch();
     test_config();
     test_dbg();
+    test_logstream();
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

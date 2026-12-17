@@ -9,6 +9,7 @@
 #include "ground/ground.h"
 #include "ground/internal.h"
 #include "ground/frame.h"
+#include "ground/logstream.h"
 #include "video/video.h"
 #include "camera/image.h"
 #include "app/app.h"
@@ -97,6 +98,46 @@ int ground_send(const uint8_t *payload, int len) {
     return write_frame(f, n, 200, 3);
 }
 
+// One log chunk (KA_MSG_LOG, ground/logstream.c): shed, never queue.
+// The write mutex is trylocked - a report, acknowledgement or FC
+// relay holding it drops the chunk outright, at no delay to them -
+// and the one frame write is bounded whole at
+// LOGSTREAM_SEND_BOUND_MS (25 ms): partial writes continue inside
+// the bound, each given only the whole milliseconds left
+// (logstream_write_timeout_ms), and a remainder that will not go is
+// dropped. So the worst a log chunk can add to a sender queued
+// behind it is 25 ms, and only when the log won the trylock first;
+// the stream then waits out a 10 ms mutex-free window before its
+// next chunk (logstream.h), so back-to-back chunks cannot stack
+// that bound ahead of the queued sender. The video never takes
+// this mutex at all. A dropped remainder
+// leaves a truncated frame the ground's parser resyncs past, and
+// the byte count both ends keep still agrees - the bytes written
+// are the bytes counted. Failures here never count toward
+// reopen_ctrl: a log chunk the radio would not take is not a
+// verdict on the control socket. The sequence number is the shared
+// tx_seq, consumed even when the chunk drops. 1 sent, 0 dropped.
+int ground_send_log(const uint8_t *payload, int len) {
+    uint8_t f[KA_LOG_HDR_LEN + KA_LOG_TEXT_MAX + FRAME_OVERHEAD];
+    if (len > KA_LOG_HDR_LEN + KA_LOG_TEXT_MAX) return 0;
+    if (pthread_mutex_trylock(&write_mtx)) return 0;
+    pthread_mutex_lock(&tx_mtx);
+    uint8_t seq = ++tx_seq;
+    pthread_mutex_unlock(&tx_mtx);
+    int n = frame_build(f, seq, 0, payload, len);
+    const uint64_t deadline = mono_us() + LOGSTREAM_SEND_BOUND_MS * 1000;
+    int off = 0;
+    while (off < n) {
+        const int timeout = logstream_write_timeout_ms(deadline, mono_us());
+        if (!timeout) break;
+        int w = bbc_write(&radio_ctrl, f + off, n - off, timeout);
+        if (w <= 0) break;
+        off += w;
+    }
+    pthread_mutex_unlock(&write_mtx);
+    return off == n;
+}
+
 // ---- receive --------------------------------------------------------------
 
 static uint8_t rxbuf[0x1400];
@@ -165,6 +206,7 @@ int ground_start(void) {
     pthread_t t;
     crc32c_init();
     bbc_set_rx(&radio_ctrl, on_rx, NULL);
+    logstream_start();   // off until commanded; before the receive thread can command it
     if (pthread_create(&t, NULL, rx_thread, NULL)) return -1;
     pthread_detach(t);
     if (pthread_create(&t, NULL, tick_thread, NULL)) return -1;

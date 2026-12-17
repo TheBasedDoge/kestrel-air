@@ -50,7 +50,9 @@ static int venc_fd = -1;
 //   fgp=0|1     the encoder's foreground protection
 //   thr=0|1     rc texture thresholds: 0 ours (stock's), 1 the SDK's defaults
 //   scene=0..3  ss_mpi_venc_set_scene_mode (1)
-//   irlog=0|1   once a second in /tmp/air.log: intra area per picture
+//   irlog=0|1   once a second in the air log (/tmp/air.log on the Lite, this
+//               file's build; the P1's is /run/kestrel-air/current.log): intra
+//               area per picture
 //   armed=1     the flight controller taken as armed (unit/fc.c): out of standby
 //               at the chosen TX power, as in flight - for bench tests
 //   pwr=N       armed: the TX power N dBm (13..26, never above the 500 mW

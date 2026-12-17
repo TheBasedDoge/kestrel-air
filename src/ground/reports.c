@@ -124,12 +124,22 @@ static void first_line(const char *path, char *out, size_t cap) {
     fclose(f);
 }
 
+// This start's number: the info's run=, and the log stream's
+// run_id (KA_MSG_LOG) - one source, so the two can never disagree
+// about which start a chunk came from. New each time kestrel-air
+// starts; a ground sends its settings again when it changes.
+uint32_t ground_run_id(void) {
+    static unsigned run;
+    if (!run) run = ((unsigned)mono_us() ^ ((unsigned)getpid() << 16)) | 1u;
+    return run;
+}
+
 // KA_MSG_INFO: what this air unit is and runs, for the ground to show, and
 // (ours, they change as it runs) the sensor's readout and exposure times.
 static void send_info(void) {
-    static char m[512];
+    static char m[576];
     static int len;
-    char out[768];
+    char out[832];
     if (!len) {
         char dir[256] = "", path[300], os[64], radio[64], stock[128] = "", line[128];
         ssize_t n = readlink("/proc/self/exe", dir, sizeof(dir) - 1);
@@ -172,6 +182,17 @@ static void send_info(void) {
                             * It starts off; only the ground's saved
                             * setting turns it on. */
                            "ringcap=1\nbitrateshare=1\n"
+                           /* Log stream (KA_CMD_LOGS/KA_MSG_LOG):
+                            * only where the supervisor keeps
+                            * /run/kestrel-air/{previous,current}.log
+                            * (the AR9311/P1 service); the Lite's
+                            * /tmp/air.log has no such pair, so it
+                            * must not claim the capability. Starts
+                            * off; only the ground's command turns
+                            * it on. */
+#ifdef KA_PLATFORM_AR9311
+                           KA_LOG_CAPABILITY
+#endif
                            /* Predictive MCS shadow (run 66):
                             * generic - the predictor runs on
                             * the ground, the air only records
@@ -237,8 +258,7 @@ static void send_info(void) {
     // has it); a goggle's Video Mode
     // offers only those. run=: new at each start, so the ground sends its settings again.
     const char *cam = image_settings(), *modes = platform_modes();
-    static unsigned run;
-    if (!run) run = ((unsigned)mono_us() ^ ((unsigned)getpid() << 16)) | 1u;
+    const unsigned run = ground_run_id();
     int strips_now, strips_max;
     video_strips(&strips_now, &strips_max);
     char strips[24] = "";
@@ -266,7 +286,7 @@ static void put16(uint8_t *p, int v) {
     memcpy(p, &x, 2);
 }
 
-// Once a second in the log (/tmp/air.log), linked or
+// Once a second in the air log, linked or
 // not: what the air side is doing, for the range of a flight - the power
 // applied and what the radio's power detectors read (TSSI, both paths), the
 // link as the radio has it, the encoder against its target.

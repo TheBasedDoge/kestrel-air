@@ -9,6 +9,9 @@
 #define RF_HW_VER     0x10    // this unit's RF board, as stock reports it
 
 int  write_frame(const uint8_t *f, int n, int timeout_ms, int tries);   // ground.c
+int  ground_send_log(const uint8_t *payload, int len);   // ground.c: one log chunk, dropped
+                                                         // rather than queued (logstream.c)
+uint32_t ground_run_id(void);   // reports.c: this start's number, the info's run=
 
 // The ground's channel settings, kept for the reports (commands.c sets them,
 // reports.c sends them back).

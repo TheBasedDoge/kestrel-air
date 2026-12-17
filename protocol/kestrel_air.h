@@ -52,7 +52,8 @@
 // at 60 and 120 - and the 864p ones its features say; a ground offers only
 // those, and asks for one of them in place of another), run (a number new
 // each time kestrel-air starts: a ground sends its settings again when it
-// changes). A key may be missing; a ground that does not know one skips it.
+// changes), logstream=1 (it streams its log on KA_CMD_LOGS, KA_MSG_LOG
+// below). A key may be missing; a ground that does not know one skips it.
 #define KA_MSG_INFO 0x50
 // The radio's TDD frame on the radio clock, once a second while known
 // (radio/frameclock.c): u8 a generation (new each time the frame's edges are
@@ -62,11 +63,66 @@
 // slices' radio-clock stamps are then on the frame's edges, to some 10-20 us;
 // a ground that finds the same edges on its own radio reads the same clock.
 #define KA_MSG_FRAME 0x51
+// A chunk of the air unit's log (ground/logstream.c), only while the
+// ground has it on (KA_CMD_LOGS; it starts off at every air start, so a
+// ground that never commands it is sent nothing). Payload:
+//   [0]    KA_MSG_LOG
+//   [1]    version, 1
+//   [2]    flags (KA_LOG_F_*)
+//   [3]    0
+//   [4..7] run_id u32 LE: the info's run=, this air start's number
+//   [8..15] offset u64 LE: the text's place in the log stream. The
+//          stream is previous.log then current.log as one sequence,
+//          anchored at each resync (the tail then is previous+current
+//          size); it only grows across rotation and truncation, and a
+//          resync_start chunk re-anchors it (offsets may then restart
+//          lower). A chunk's text follows the chunk before it exactly
+//          when its offset is that chunk's offset plus its text length.
+//   [16..19] dropped_before u32 LE, saturating: log bytes lost since
+//          the last chunk sent (skipped backlog, a chunk the radio
+//          would not take), not a running total; 0 in a clean stream.
+//          The catch-up bound itself is not dropped: a resync's first
+//          data chunk simply starts near the tail.
+//   [20..] text, at most 512 bytes, as written but sanitised:
+//          printable ASCII and '\n' kept, tab sent as space, every
+//          other byte '?'. A partial final line is sent as it stands.
+// On enable the air first sends a zero-text resync_start chunk (proof
+// the stream is running, even with no log file yet), then catch-up:
+// the last at most 128 KiB of previous+current, flagged catchup while
+// its bytes precede the resync's tail, then the live tail. Rate is
+// token-bucketed by Link Fallback rung (12288 B/s at R0 or off, 6144
+// R1, 2048 R2, frame bytes counted, burst 1024); backlog past 256 KiB
+// is skipped to the last 128 KiB (gap_before, dropped_before counts
+// it). Rotation (current renamed to previous, a new current) and
+// truncation set rotation_since_last on the next chunk; any loss sets
+// gap_before. Re-enabling while on resyncs again, at most once per
+// 5 s; an enable inside that window is answered with a zero-text
+// resync_start proof chunk at the cursor instead (gap_before and
+// dropped_before on it if bytes were dropped before the cursor),
+// catch-up not restarted, so a quiet log still proves the stream
+// running after a link flap. On disable a zero-text end chunk is
+// sent best-effort (likewise gap_before and dropped_before when
+// bytes were dropped before the cursor) and the stream stops.
+// While the radio is unconnected nothing is sent and
+// the cursor is kept; a ground resyncs on link-up to cover the gap.
+#define KA_MSG_LOG 0x60
+#define KA_LOG_VERSION 1
+#define KA_LOG_HDR_LEN 20
+#define KA_LOG_TEXT_MAX 512
+#define KA_LOG_F_CATCHUP   0x01   // catch-up bytes, before the resync's tail
+#define KA_LOG_F_GAP       0x02   // bytes were lost before this chunk
+#define KA_LOG_F_ROTATION  0x04   // the log rotated or was truncated since the last chunk
+#define KA_LOG_F_RESYNC    0x08   // a resync starts here (zero text, re-anchors offset)
+#define KA_LOG_F_END       0x10   // the stream ends here (zero text, on disable)
+#define KA_LOG_CAPABILITY "logstream=1\n"
 
 // ---- ground -> air commands that are ours ------------------------------------
 #define KA_CMD_MAX_KBPS 0x40   // u32 LE: video bitrate cap in kbps, 0 = none
 #define KA_CMD_MAX_BW   0x41   // u8: video link bandwidth cap in MHz (20, or 40/0 = none)
-#define KA_CMD_LOGS     0x42   // u8: the goggle's Debug Info; ignored (the air keeps no logs on its flash)
+#define KA_CMD_LOGS     0x42   // u8: the air log stream (KA_MSG_LOG), 1 on, 0 off, exactly
+                               // two bytes; anything else is refused and changes nothing.
+                               // Starts off at every air start; an air unit that streams
+                               // says logstream=1 in its info (KA_MSG_INFO)
 #define KA_CMD_MAX_EXP  0x43   // u32 LE: the auto exposure's longest exposure in us, 0 = none
                                // (the camera's own); an air unit that takes it says maxexp=1
                                // in its info (KA_MSG_INFO)

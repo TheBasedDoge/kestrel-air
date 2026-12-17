@@ -138,7 +138,8 @@ when it starts, and names any it does not know; the full list is in
 Encoder settings can also be changed while it runs, to judge them on the screen:
 write `name=value` lines to `/tmp/ka-tune` on the unit (RAM only, gone at the next
 boot) and kestrel-air applies the file within half a second, logging `video: tune:` in
-`/tmp/air.log`. Names: `ir`, `ir_qp`, `gop`, `ir_mode`, `row_qp` (rc `row_qp_delta`,
+the air log (`/run/kestrel-air/current.log` on the P1, `/tmp/air.log` on the Lite).
+Names: `ir`, `ir_qp`, `gop`, `ir_mode`, `row_qp` (rc `row_qp_delta`,
 6), `i_prop` (`max_i_proportion`, 3), `min_qp`, `max_qp`, `cu` (1 stock's CU costs, 0
 the encoder's own), `roi` (poor-link side regions: 0 never, 1 stock's QP 51, 2 QP +6),
 `fgp` (foreground protection 0/1), `thr` (rc texture thresholds: 0 ours, 1 the SDK's),

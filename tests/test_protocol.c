@@ -44,4 +44,13 @@ void test_protocol(void) {
     // actuating new air; the command byte above is unchanged.
     CHECK(strcmp(KA_LINK_FALLBACK_CAPABILITY, "linkfallback=1\n") == 0);
     CHECK(strcmp(KA_LINK_FALLBACK_LEGACY_CAPABILITY, "race=1\n") == 0);
+    // The log stream (run110): KA_MSG_LOG is ours air->ground,
+    // past the command range; KA_CMD_LOGS (0x42, above) is live,
+    // not reserved. Flags are one bit each.
+    CHECK(KA_MSG_LOG == 0x60 && KA_LOG_VERSION == 1);
+    CHECK(KA_LOG_HDR_LEN == 20 && KA_LOG_TEXT_MAX == 512);
+    CHECK(KA_LOG_F_CATCHUP == 0x01 && KA_LOG_F_GAP == 0x02 &&
+          KA_LOG_F_ROTATION == 0x04 && KA_LOG_F_RESYNC == 0x08 &&
+          KA_LOG_F_END == 0x10);
+    CHECK(strcmp(KA_LOG_CAPABILITY, "logstream=1\n") == 0);
 }

@@ -17,6 +17,7 @@
 #include "app/config.h"
 #include "app/state.h"
 #include "ground/ground.h"
+#include "ground/logstream.h"
 #include "ground/reserved.h"
 #include "camera/image.h"
 #include "camera/pipeline.h"
@@ -411,9 +412,10 @@ void dispatch(const uint8_t *p, int len) {
         video_set_strip_overlap(
             overlap_rows[ka_setting_strip_overlap_coerce(p[1])]);
     } break;
-    // No flight logs on the air unit's flash any more, whatever the goggle's
-    // Debug Info says (/tmp/air.log, in RAM, has the same output).
-    case KA_CMD_LOGS:     break;
+    // The air log stream (KA_MSG_LOG): u8 1 on, 0 off, exactly two
+    // bytes; garbage is refused loudly once per value and state,
+    // state unchanged (ground/logstream.h). Starts off every start.
+    case KA_CMD_LOGS:     logstream_command(p, len); break;
     case 0x07: case 0x0f: case 0x11: case 0x13: case 0x14: case 0x15: case 0x17:
     case 0x18: case 0x19: case 0x1a: case 0x1d: case 0x1f:
         break;                          // logged only by stock
