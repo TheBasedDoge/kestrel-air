@@ -44,13 +44,19 @@ void test_protocol(void) {
     // actuating new air; the command byte above is unchanged.
     CHECK(strcmp(KA_LINK_FALLBACK_CAPABILITY, "linkfallback=1\n") == 0);
     CHECK(strcmp(KA_LINK_FALLBACK_LEGACY_CAPABILITY, "race=1\n") == 0);
-    // The log stream (run110): KA_MSG_LOG is ours air->ground,
-    // past the command range; KA_CMD_LOGS (0x42, above) is live,
-    // not reserved. Flags are one bit each.
-    CHECK(KA_MSG_LOG == 0x60 && KA_LOG_VERSION == 1);
-    CHECK(KA_LOG_HDR_LEN == 20 && KA_LOG_TEXT_MAX == 512);
+    // The log stream (run110, wire v2 run111): KA_MSG_LOG is ours
+    // air->ground, past the command range; KA_CMD_LOGS (0x42,
+    // above) is live, not reserved. Flags are one bit each, and
+    // PROOF/HEARTBEAT are distinct from RESYNC (C5/C2): a proof
+    // can never forge resync provenance. Header v2 declares
+    // tail_offset after dropped_before (C3). Lite prune (C24) is
+    // a build-graph check in the Makefile test target: no
+    // logstream object in the hisilicon graph, present in ar9311.
+    CHECK(KA_MSG_LOG == 0x60 && KA_LOG_VERSION == 2);
+    CHECK(KA_LOG_HDR_LEN == 28 && KA_LOG_TEXT_MAX == 512);
     CHECK(KA_LOG_F_CATCHUP == 0x01 && KA_LOG_F_GAP == 0x02 &&
           KA_LOG_F_ROTATION == 0x04 && KA_LOG_F_RESYNC == 0x08 &&
-          KA_LOG_F_END == 0x10);
+          KA_LOG_F_END == 0x10 && KA_LOG_F_PROOF == 0x20 &&
+          KA_LOG_F_HEARTBEAT == 0x40);
     CHECK(strcmp(KA_LOG_CAPABILITY, "logstream=1\n") == 0);
 }

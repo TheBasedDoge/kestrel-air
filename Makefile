@@ -33,6 +33,12 @@ SRCS = $(SRC_DIR)/main.c $(wildcard $(SRC_DIR)/*/*.c) $(wildcard $(SRC_DIR)/back
 ifeq ($(BACKEND),ar9311)
 SRCS := $(filter-out src/camera/pipeline.c src/camera/image.c src/video/encoder.c,$(SRCS))
 CFLAGS += -DKA_PLATFORM_AR9311
+else
+# The air log stream is P1/AR9311 only (run111 C24): the Lite has
+# no supervisor log pair, so the streamer is deleted from its
+# build, not shipped dormant behind KA_CMD_LOGS. Its dispatch is
+# inert and no capability is advertised (commands.c/reports.c).
+SRCS := $(filter-out src/ground/logstream.c,$(SRCS))
 endif
 BUILD_DIR = .build/$(BACKEND)
 OBJS = $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRCS))
@@ -118,6 +124,14 @@ tests/run: $(TEST_SRCS) $(wildcard tests/*.h) $(wildcard protocol/*.h)
 	$(HOSTCC) -O1 -g -Wall -Wextra -pthread -I$(SRC_DIR) -Iprotocol -Itests -o $@ $(TEST_SRCS) -lm
 test: tests/run
 	./tests/run
+	@# Lite logstream prune (C24): the hisilicon build graph must
+	@# contain no logstream object, the ar9311 graph must. A dry
+	@# run only - no toolchain or ar_libre needed to list objects.
+	@if $(MAKE) -n BACKEND=hisilicon ARLIBRE=/nonexistent all 2>/dev/null | grep -q logstream; then \
+		echo "FAIL: logstream compiled into the Lite (hisilicon) build"; exit 1; fi
+	@$(MAKE) -n BACKEND=ar9311 ARLIBRE=/nonexistent all 2>/dev/null | grep -q logstream || \
+		{ echo "FAIL: logstream missing from the ar9311 build"; exit 1; }
+	@echo "lite logstream prune: hisilicon graph clean, ar9311 graph has logstream"
 	@mkdir -p .build/tests
 	$(HOSTCC) -O1 -g -Wall -Wextra -Werror -Isrc tests/storage/file.c \
 		src/common/file.c -Wl,--wrap=fsync -Wl,--wrap=rename -o .build/tests/storage

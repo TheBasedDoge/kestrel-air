@@ -412,10 +412,28 @@ void dispatch(const uint8_t *p, int len) {
         video_set_strip_overlap(
             overlap_rows[ka_setting_strip_overlap_coerce(p[1])]);
     } break;
-    // The air log stream (KA_MSG_LOG): u8 1 on, 0 off, exactly two
-    // bytes; garbage is refused loudly once per value and state,
-    // state unchanged (ground/logstream.h). Starts off every start.
-    case KA_CMD_LOGS:     logstream_command(p, len); break;
+    // The air log stream (KA_MSG_LOG, wire v2): {0x42,1} legacy
+    // enable, {0x42,1,run_id,expected} extended resume enable,
+    // {0x42,0} disable; garbage is refused loudly once per
+    // shape/value/state, state unchanged (ground/logstream.h).
+    // Starts off every start. Lite: the streamer is not compiled
+    // in and dispatch is inert - refused, nothing streams, no
+    // capability advertised (C24; pruned means deleted, not a
+    // dormant proof-only streamer behind a stock-shaped command).
+    case KA_CMD_LOGS:
+#ifdef KA_PLATFORM_AR9311
+        logstream_command(p, len);
+#else
+        {
+            static int refused;
+            if (!refused) {
+                refused = 1;
+                printf("ground: KA_CMD_LOGS refused: no log stream on this unit "
+                       "(Lite; streamer not compiled in)\n");
+            }
+        }
+#endif
+        break;
     case 0x07: case 0x0f: case 0x11: case 0x13: case 0x14: case 0x15: case 0x17:
     case 0x18: case 0x19: case 0x1a: case 0x1d: case 0x1f:
         break;                          // logged only by stock

@@ -182,14 +182,15 @@ static void send_info(void) {
                             * It starts off; only the ground's saved
                             * setting turns it on. */
                            "ringcap=1\nbitrateshare=1\n"
-                           /* Log stream (KA_CMD_LOGS/KA_MSG_LOG):
-                            * only where the supervisor keeps
-                            * /run/kestrel-air/{previous,current}.log
-                            * (the AR9311/P1 service); the Lite's
-                            * /tmp/air.log has no such pair, so it
-                            * must not claim the capability. Starts
-                            * off; only the ground's command turns
-                            * it on. */
+                           /* Log stream (KA_CMD_LOGS/KA_MSG_LOG,
+                            * wire v2): only where the supervisor
+                            * keeps /run/kestrel-air/{previous,
+                            * current}.log (the AR9311/P1 service).
+                            * The Lite has no such pair and no
+                            * streamer compiled in (C24), so it
+                            * must not claim the capability and its
+                            * dispatch is inert. Starts off; only
+                            * the ground's command turns it on. */
 #ifdef KA_PLATFORM_AR9311
                            KA_LOG_CAPABILITY
 #endif

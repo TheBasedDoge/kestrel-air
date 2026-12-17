@@ -65,64 +65,98 @@
 #define KA_MSG_FRAME 0x51
 // A chunk of the air unit's log (ground/logstream.c), only while the
 // ground has it on (KA_CMD_LOGS; it starts off at every air start, so a
-// ground that never commands it is sent nothing). Payload:
+// ground that never commands it is sent nothing). Wire v2 (run111;
+// v1 had no tail_offset and proof chunks reused the RESYNC flag, so a
+// proof could forge resync provenance - C5). Payload:
 //   [0]    KA_MSG_LOG
-//   [1]    version, 1
+//   [1]    version, 2
 //   [2]    flags (KA_LOG_F_*)
 //   [3]    0
 //   [4..7] run_id u32 LE: the info's run=, this air start's number
 //   [8..15] offset u64 LE: the text's place in the log stream. The
 //          stream is previous.log then current.log as one sequence,
-//          anchored at each resync (the tail then is previous+current
-//          size); it only grows across rotation and truncation, and a
-//          resync_start chunk re-anchors it (offsets may then restart
-//          lower). A chunk's text follows the chunk before it exactly
-//          when its offset is that chunk's offset plus its text length.
+//          anchored at each catch-up resync (the tail then is
+//          previous+current size); it only grows across rotation and
+//          truncation until a catch-up resync re-anchors it. A
+//          chunk's text follows the chunk before it exactly when its
+//          offset is that chunk's offset plus its text length.
 //   [16..19] dropped_before u32 LE, saturating: log bytes lost since
 //          the last chunk sent (skipped backlog, a chunk the radio
-//          would not take), not a running total; 0 in a clean stream.
-//          The catch-up bound itself is not dropped: a resync's first
-//          data chunk simply starts near the tail.
-//   [20..] text, at most 512 bytes, as written but sanitised:
+//          would not take after bounded retries, supervisor drops
+//          when the supervisor reports them), not a running total;
+//          0 in a clean stream. The catch-up bound itself is not
+//          dropped: a catch-up resync's first data chunk simply
+//          starts near the tail, and its RESYNC provenance says so.
+//   [20..27] tail_offset u64 LE: the stream's tail (high-water) as
+//          the air knew it when the chunk was sent - declared on
+//          every chunk, resync, proof, heartbeat and end included
+//          (C3), so a prefix, a mid-catch-up disable or a lost tail
+//          chunk cannot grade as complete: completeness needs
+//          offset+text reaching a declared tail, not marker pairing.
+//   [28..] text, at most 512 bytes, as written but sanitised:
 //          printable ASCII and '\n' kept, tab sent as space, every
 //          other byte '?'. A partial final line is sent as it stands.
-// On enable the air first sends a zero-text resync_start chunk (proof
-// the stream is running, even with no log file yet), then catch-up:
-// the last at most 128 KiB of previous+current, flagged catchup while
-// its bytes precede the resync's tail, then the live tail. Rate is
-// token-bucketed by Link Fallback rung (12288 B/s at R0 or off, 6144
-// R1, 2048 R2, frame bytes counted, burst 1024); backlog past 256 KiB
-// is skipped to the last 128 KiB (gap_before, dropped_before counts
-// it). Rotation (current renamed to previous, a new current) and
-// truncation set rotation_since_last on the next chunk; any loss sets
-// gap_before. Re-enabling while on resyncs again, at most once per
-// 5 s; an enable inside that window is answered with a zero-text
-// resync_start proof chunk at the cursor instead (gap_before and
-// dropped_before on it if bytes were dropped before the cursor),
-// catch-up not restarted, so a quiet log still proves the stream
-// running after a link flap. On disable a zero-text end chunk is
-// sent best-effort (likewise gap_before and dropped_before when
-// bytes were dropped before the cursor) and the stream stops.
-// While the radio is unconnected nothing is sent and
-// the cursor is kept; a ground resyncs on link-up to cover the gap.
+// Flags are distinct provenance, never interchangeable: RESYNC starts
+// a (re)anchored or resumed segment at its offset; PROOF answers a
+// debounced re-enable at the cursor and starts nothing; HEARTBEAT is
+// the 1 Hz zero-text liveness proof while on and idle, at the cursor;
+// END closes on disable. All four are zero-text and carry cursor
+// (offset) and tail_offset. GAP: bytes were lost before this chunk
+// (dropped_before counts them when countable, 0 when not, as in a
+// double rotation). CATCHUP: bytes before the resync's declared
+// tail. ROTATION: the log rotated or was truncated since the last
+// chunk. A proof or heartbeat never carries RESYNC.
+// Enable (KA_CMD_LOGS): legacy {0x42,1} - catch-up (the last at most
+// 128 KiB of previous+current) on first enable, thereafter resume
+// from the retained air cursor: the cursor is kept across a link
+// flap and across disable, and a re-enable never rewinds past
+// progress already made (C7 flap starvation: restarting catch-up on
+// every flap starved the live tail indefinitely). Extended
+// {0x42,1,run_id u32 LE,expected u64 LE} - resume from the ground's
+// expected offset when run_id is this start's and expected lies
+// within the same previous+current pair generation (rewinding to
+// expected when the ground is behind the air cursor, skipping ahead
+// when it is ahead); a run mismatch or an expected outside the pair
+// falls back to catch-up. Disable {0x42,0}: a zero-text END chunk
+// best-effort (bounded retries), cursor retained. Anything else is
+// garbage: refused loudly, state unchanged. A re-enable while on
+// inside the debounce window, with nothing to reposition, is
+// answered with a PROOF chunk at the cursor instead of a resync.
+// Rate is token-bucketed by Link Fallback rung (12288 B/s at R0 or
+// off, 6144 R1, 2048 R2, frame bytes counted, burst 1024; constants
+// bench-tunable, LF-off full rate is a policy decision still Alex's,
+// logged in the stream stats - C10); backlog past 256 KiB is skipped
+// to the last 128 KiB (GAP, dropped_before counts it). A chunk the
+// radio would not take is retried at the next wake, bounded, before
+// it counts as dropped (C3). While the radio is unconnected nothing
+// is sent and the cursor is kept; the ground resumes on link-up
+// with its expected offset to cover the gap.
 #define KA_MSG_LOG 0x60
-#define KA_LOG_VERSION 1
-#define KA_LOG_HDR_LEN 20
+#define KA_LOG_VERSION 2
+#define KA_LOG_HDR_LEN 28
 #define KA_LOG_TEXT_MAX 512
 #define KA_LOG_F_CATCHUP   0x01   // catch-up bytes, before the resync's tail
 #define KA_LOG_F_GAP       0x02   // bytes were lost before this chunk
 #define KA_LOG_F_ROTATION  0x04   // the log rotated or was truncated since the last chunk
-#define KA_LOG_F_RESYNC    0x08   // a resync starts here (zero text, re-anchors offset)
+#define KA_LOG_F_RESYNC    0x08   // a resync starts here (zero text, offset is the segment start)
 #define KA_LOG_F_END       0x10   // the stream ends here (zero text, on disable)
+#define KA_LOG_F_PROOF     0x20   // debounced-enable proof at the cursor (zero text, NOT a resync)
+#define KA_LOG_F_HEARTBEAT 0x40   // idle liveness proof at the cursor (zero text, 1 Hz while on)
 #define KA_LOG_CAPABILITY "logstream=1\n"
 
 // ---- ground -> air commands that are ours ------------------------------------
 #define KA_CMD_MAX_KBPS 0x40   // u32 LE: video bitrate cap in kbps, 0 = none
 #define KA_CMD_MAX_BW   0x41   // u8: video link bandwidth cap in MHz (20, or 40/0 = none)
-#define KA_CMD_LOGS     0x42   // u8: the air log stream (KA_MSG_LOG), 1 on, 0 off, exactly
-                               // two bytes; anything else is refused and changes nothing.
-                               // Starts off at every air start; an air unit that streams
-                               // says logstream=1 in its info (KA_MSG_INFO)
+#define KA_CMD_LOGS     0x42   // the air log stream (KA_MSG_LOG): {0x42,1} legacy enable
+                               // (catch-up, then resume the retained cursor), {0x42,1,
+                               // run_id u32 LE, expected u64 LE} extended enable (resume
+                               // from the ground's expected offset if same run and within
+                               // the pair, else catch-up), {0x42,0} disable; anything else
+                               // is garbage, refused loudly, state unchanged. Starts off
+                               // at every air start; an air unit that streams says
+                               // logstream=1 in its info (KA_MSG_INFO). Only the P1/AR9311
+                               // build compiles the streamer in; on the Lite the command
+                               // is inert (refused, nothing streams - C24).
 #define KA_CMD_MAX_EXP  0x43   // u32 LE: the auto exposure's longest exposure in us, 0 = none
                                // (the camera's own); an air unit that takes it says maxexp=1
                                // in its info (KA_MSG_INFO)

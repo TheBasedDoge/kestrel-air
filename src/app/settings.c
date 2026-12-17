@@ -34,7 +34,7 @@ static const struct { const char *name, *def, *what; } known[] = {
     { "KA_EARLY_ROW",  "64/90 height", "whole-picture early mark row (backends/ar9311/encoder.c)" },
     { "KA_SENSOR",     "sc231ai",      "the sensor driver the launcher found (backends/ar9311/pipeline.c)" },
     { "KA_READY_FILE", "",             "a file written once camera+radio are up (app/app.c)" },
-    { "KA_LOGSTREAM_DIR", "/run/kestrel-air", "directory holding previous.log/current.log for the log stream (ground/logstream.c)" },
+    { "KA_LOGSTREAM_DIR", "/run/kestrel-air", "bench/test override only: directory holding previous.log/current.log for the log stream; loud in the log when set (ground/logstream.c, C24)" },
 };
 
 // Deleted controls' env overrides (run 97 prune): setting one must

@@ -57,6 +57,6 @@ void test_reserved(void) {
     CHECK(reserved_standard(0x52, zero2, 2) == -1);   // Codec Clock
     CHECK(reserved_standard(0x57, zero2, 2) == -1);   // HTS Poke
     CHECK(reserved_standard(0x44, zero2, 2) == -1);   // Strips
-    CHECK(reserved_standard(0x42, zero2, 2) == -1);   // Logs: live again run110, never reserved
+    CHECK(reserved_standard(0x42, zero2, 2) == -1);   // Logs: live run110, wire v2 run111, never reserved
     CHECK(reserved_standard(0x60, zero2, 2) == -1);   // KA_MSG_LOG is air->ground, not a command
 }

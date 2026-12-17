@@ -174,6 +174,24 @@ GPL-3.0 ([LICENSE](LICENSE)), with an additional permission to combine
 kestrel-air with the Hi3516CV610 SDK's libraries
 ([LICENSE.exception](LICENSE.exception)).
 
+## Air log stream (P1/AR9311 only)
+
+kestrel-gnd can stream the air log (`/run/kestrel-air/{previous,current}.log`)
+over the radio as `KA_MSG_LOG` chunks (wire v2, `protocol/kestrel_air.h`):
+28-byte header with run_id, offset, dropped_before and a declared
+tail_offset on every chunk, distinct RESYNC/PROOF/HEARTBEAT/END provenance
+flags, at most 512 bytes of sanitised text. It starts off at every air
+start and only the ground's `KA_CMD_LOGS` turns it on: legacy `{0x42,1}`
+(catch-up of the last 128 KiB, then resume the retained cursor across
+flaps and disable), extended `{0x42,1,run_id,expected}` (resume from the
+ground's expected offset when the run matches and the offset is within
+the same log pair, else catch-up), `{0x42,0}` disable; anything else is
+refused loudly. While on and idle it sends a 1 Hz zero-text heartbeat at
+cursor+tail. The Lite build does not compile the streamer in and its
+command dispatch is inert. Rate constants are bench-tunable
+(`src/ground/logstream.h`); the LF-off full rate is logged in the stream
+stats, its budget policy still to be decided.
+
 The fpvOS AR9311 service supervises the launcher and camera workers as one
 process group. Kestrel handles SIGTERM and SIGINT through the same normal
 shutdown path. Stop `/etc/init.d/S60kestrel-air` before launching a manual camera
