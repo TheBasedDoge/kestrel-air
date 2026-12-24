@@ -51,6 +51,14 @@ void bbc_set_rx(bbc_sock *s, bbc_rx_cb rx, void *rx_arg);
 // radio took, or -1 on a timeout or a dead connection.
 int bbc_write(bbc_sock *s, const void *data, uint32_t len, int timeout_ms);
 
+// The same for a slice, which can take more than one write (ar_libre sends at
+// most 10,213 data bytes in one): the writes go back to back, and the replies
+// are collected after, instead of each write waiting for the reply to the one
+// before. Returns the bytes the radio took in order from the start - less than
+// len where it refused a write, the rest for the caller to send again - or -1.
+// KA_WRITE_BATCH=0: bbc_write, one write at a time, as stock.
+int bbc_write_slice(bbc_sock *s, const void *data, uint32_t len, int timeout_ms);
+
 // The ioctl session: one connection of its own for every get (0x01xxxxxx)
 // and set (0x02xxxxxx) request, as stock keeps it. bbc_ioctl returns the
 // reply's status (>= 0) or -1 on a timeout or a dead connection; the reply

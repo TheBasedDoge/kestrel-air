@@ -133,10 +133,11 @@ void bbc_set_rx(bbc_sock *s, bbc_rx_cb rx, void *rx_arg) {
     pthread_mutex_unlock(&s->mtx);
 }
 
-int bbc_write(bbc_sock *s, const void *data, uint32_t len, int timeout_ms) {
+static int write_one(bbc_sock *s, const void *data, uint32_t len, int timeout_ms, int batch) {
     if (!s->alive) return -1;
     uint64_t t0 = mono_us();
-    int w = bb_socket_write(s->fd, data, len, timeout_ms);
+    int w = batch ? arlink_socket_write_all(s->fd, data, len, timeout_ms)
+                  : bb_socket_write(s->fd, data, len, timeout_ms);
     pthread_mutex_lock(&s->mtx);
     if (w > 0) {
         if (s->nlat < 1024) s->lat_us[s->nlat++] = (int)(mono_us() - t0);
@@ -146,6 +147,22 @@ int bbc_write(bbc_sock *s, const void *data, uint32_t len, int timeout_ms) {
     }
     pthread_mutex_unlock(&s->mtx);
     return w > 0 ? w : -1;
+}
+
+int bbc_write(bbc_sock *s, const void *data, uint32_t len, int timeout_ms) {
+    return write_one(s, data, len, timeout_ms, 0);
+}
+
+// ar_libre measured the wait it saves on an air unit's SDIO: the next piece of
+// a slice went ~1.1 ms after the last one (p90 1.8), back to back 0.7 (p90
+// 1.0). Open8030 as an air unit queues five writes on the video port. A radio
+// that queues one (stock) refuses a write that comes too soon, nothing lost:
+// the library then goes by the radio's own count, and the caller sends the
+// rest again.
+int bbc_write_slice(bbc_sock *s, const void *data, uint32_t len, int timeout_ms) {
+    static int batch = -1;
+    if (batch < 0) batch = env_int("KA_WRITE_BATCH", 1) != 0;
+    return write_one(s, data, len, timeout_ms, batch);
 }
 
 int bbc_ioctl_connect(bbc_ioctl_conn *c) {
@@ -168,7 +185,7 @@ int bbc_write_async(bbc_sock *s, const void *data, uint32_t len, int window, int
     const uint8_t *p = data;
     uint32_t off = 0;
     while (off < len) {
-        int w = bbc_write(s, p + off, len - off, timeout_ms);
+        int w = bbc_write_slice(s, p + off, len - off, timeout_ms);
         if (w <= 0) return -1;
         off += (uint32_t)w;
     }

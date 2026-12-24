@@ -921,7 +921,7 @@ static int stream_send(uint8_t *p, uint32_t n) {
     uint32_t off = 0;
     while (off < n) {
         if (!radio_connected()) return -1;
-        int w = bbc_write(&radio_video, p + off, n - off, 1500);
+        int w = bbc_write_slice(&radio_video, p + off, n - off, 1500);
         if (w <= 0) return -1;
         off += (uint32_t)w;
     }
