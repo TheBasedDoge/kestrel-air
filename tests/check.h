@@ -37,3 +37,4 @@ void test_logstream(void);
 void test_echo(void);
 void test_lanes(void);
 void test_chipsample(void);
+void test_replyprio(void);

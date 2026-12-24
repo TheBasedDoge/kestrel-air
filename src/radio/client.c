@@ -6,13 +6,16 @@
 // event itself; the calls here map onto it one for one. Pipelined writes
 // (bbc_write_async, --bb-window above 1) are written synchronously for now.
 #include "radio/client.h"
+#include "radio/replyprio.h"
 #include "app/settings.h"
 
 void bbc_bus_watchdog_start(void);   // below
 #include <arlink.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,20 +38,46 @@ static bb_dev_handle_t *bb_dev;
 // video threads that wait on it, below the kernel's interrupt threads. Its work
 // is a frame split and a wake-up; events are only queued there (radio.c).
 // The library's heartbeat inherits it too: one empty frame every 120 ms.
-#define REPLY_PRIO 45
+// Which of this process's threads run at FIFO prio: what the scheduler says, not
+// what was asked of it.
+static int threads_at(int prio) {
+    DIR *d = opendir("/proc/self/task");
+    int n = 0;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        const int tid = atoi(e->d_name);
+        struct sched_param sp;
+        if (tid > 0 && sched_getscheduler(tid) == SCHED_FIFO && !sched_getparam(tid, &sp) && sp.sched_priority == prio) n++;
+    }
+    if (d) closedir(d);
+    return n;
+}
 
 static int connect_host(void) {
-    int policy = SCHED_OTHER;
-    struct sched_param was = { 0 }, sp = { .sched_priority = env_int("KA_REPLY_PRIO", REPLY_PRIO) };
-    int raised = 0;
-    if (sp.sched_priority > 0 && !pthread_getschedparam(pthread_self(), &policy, &was)) {
-        const int r = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-        raised = r == 0;
-        if (r) printf("sched: radio replies: SCHED_FIFO %d refused (%s), keeping SCHED_OTHER\n",
-                      sp.sched_priority, strerror(r));
+    const int asked = env_int("KA_REPLY_PRIO", REPLY_PRIO), prio = reply_prio(asked);
+    int policy = SCHED_OTHER, before = 0, e = 0;
+    struct sched_param was = { 0 }, sp = { .sched_priority = prio };
+    if (prio != (asked < 0 ? 0 : asked))
+        printf("sched: radio replies: KA_REPLY_PRIO %d is outside %d-%d, taken as %d\n",
+               asked, REPLY_PRIO_MIN, REPLY_PRIO_MAX, prio);
+    if (prio) {
+        before = threads_at(prio);
+        e = pthread_getschedparam(pthread_self(), &policy, &was);
+        if (!e) e = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     }
     const int r = bb_host_connect(&bb_host, NULL, 0);
-    if (raised) pthread_setschedparam(pthread_self(), policy, &was);
+    if (prio && !e) {
+        const int back = pthread_setschedparam(pthread_self(), policy, &was);
+        if (back) printf("sched: radio replies: THE CONNECTING THREAD STAYS AT FIFO %d (%s)\n", prio, strerror(back));
+        // This thread is counted out where it could not be put back.
+        const int on = threads_at(prio) - before - (back != 0);
+        if (r == 0 && on > 0)
+            printf("sched: radio replies: SCHED_FIFO %d, %d threads of the library's running at it\n", prio, on);
+        else if (r == 0)
+            printf("sched: radio replies: SCHED_FIFO %d ASKED, NO THREAD OF THE LIBRARY'S RUNS AT IT\n", prio);
+    } else if (r == 0) {
+        printf("sched: radio replies: SCHED_OTHER (%s)\n",
+               e ? strerror(e) : "KA_REPLY_PRIO=0");
+    }
     return r;
 }
 

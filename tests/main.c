@@ -35,6 +35,7 @@ int main(void) {
     test_echo();
     test_lanes();
     test_chipsample();
+    test_replyprio();
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
 }
