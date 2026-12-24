@@ -441,16 +441,20 @@ static void ring_cap_poll(void) {
 // busy (the drop thread then pauses the encoder) or trims the bitrate.
 static void cache_monitor(void) {
     static int cnt5;
+    static uint64_t step_us;
+    const uint64_t now = mono_us();
+    const int step_ok = ringcap_step_ok(ringcap.paused, now - step_us);
     int n = ring_count();
     if (n >= 16) {
         __atomic_or_fetch(&busy, 2, __ATOMIC_RELAXED);
     } else if (n >= 10) {
         if (!(fc_bitmap & 8)) return;
-        if (cnt5 == 0) {
+        if (cnt5 == 0 && step_ok) {
             if (video_verbose) printf("video: bitrate down, %d pictures queued in the encoder\n", n);
+            step_us = now;
             venc_down(1);
         }
-        cnt5 = (cnt5 + 1) % 5;
+        if (cnt5 || step_ok) cnt5 = (cnt5 + 1) % 5;
     } else {
         __atomic_and_fetch(&busy, ~2, __ATOMIC_RELAXED);
     }
@@ -463,7 +467,7 @@ static void cache_monitor(void) {
             __atomic_or_fetch(&busy, 2, __ATOMIC_RELAXED);
         } else if (fb && v > fb * 11 / 10) {
             if (video_verbose) printf("video: bitrate down, local backlog (%d)\n", c);
-            if (c > 3) { c = 0; venc_down(1); }
+            if (c > 3 && step_ok) { c = 0; step_us = now; venc_down(1); }
             c++;
         }
     }
@@ -547,6 +551,7 @@ static void *read_thread(void *arg) {
     int cnt = 0, slice_idx = 0, first = 1;
     uint8_t *pkt = NULL;
     uint32_t coef_t = 0;
+    uint64_t climb_us = 0;      // the rate's last step up
 
     for (;;) {
         if (cmd_req) {
@@ -623,7 +628,9 @@ static void *read_thread(void *arg) {
         int cur = venc_kbps, want = radio_tgt_bitrate();
         if (cur < want) {
             cnt++;
-            if (cnt == 1 || cnt > (first ? 20 : 48)) {
+            const uint64_t now_us = mono_us();
+            if ((cnt == 1 || cnt > (first ? 20 : 48)) && ringcap_step_ok(ringcap.paused, now_us - climb_us)) {
+                climb_us = now_us;
                 if (radio_retx_too_many()) {
                     int nk = (int)((double)cur - (double)want * 0.1);
                     if (nk >= want / 2) set_venc_bitrate(0, nk, 3);

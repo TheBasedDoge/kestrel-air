@@ -104,6 +104,16 @@ static inline int ringcap_eval(ringcap_state *s, int cap_ms, int64_t head_age_us
     return 0;
 }
 
+// The read thread's own steps of the rate - the climb towards the target, the
+// trims at a backlog - are paced by counting its passes, one a slice. With the
+// input paused there are no slices, only the resume's empty looks every 2 ms:
+// counted alone, a backlog of 10-15 would take the rate to its floor in some
+// 280 ms. So paused, a step also waits until this long after the last one.
+#define RINGCAP_STEP_US 100000
+static inline int ringcap_step_ok(int paused, uint64_t since_us) {
+    return !paused || since_us >= RINGCAP_STEP_US;
+}
+
 // The send thread's backstop: with a cap on, a head slice this old drops
 // its whole picture. Off, nothing is ever stale: today exactly.
 static inline int ringcap_stale(int cap_ms, uint64_t head_age_us) {
