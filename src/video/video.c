@@ -1227,6 +1227,7 @@ static void set_fifo(pthread_t t, int prio, const char *tag)
 int video_start(void) {
     pthread_t t;
     if (ring_init()) return -1;
+    tstat_start();
     if (pthread_create(&t, NULL, send_thread, NULL)) return -1;
     set_fifo(t, 30, "send");
     pthread_detach(t);
