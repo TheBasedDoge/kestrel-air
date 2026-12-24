@@ -6,10 +6,12 @@
 // event itself; the calls here map onto it one for one. Pipelined writes
 // (bbc_write_async, --bb-window above 1) are written synchronously for now.
 #include "radio/client.h"
+#include "app/settings.h"
 
 void bbc_bus_watchdog_start(void);   // below
 #include <arlink.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -22,12 +24,40 @@ static pthread_mutex_t conn_mtx = PTHREAD_MUTEX_INITIALIZER;
 static bb_host_t *bb_host;
 static bb_dev_handle_t *bb_dev;
 
+// The library's reader thread carries every reply from the radio. A video
+// write is not over until its reply has come through that thread, and the send
+// thread (FIFO 30, video/video.c) starts no other slice before then - nor does
+// any request to the radio come back sooner. The thread inherits the scheduling
+// of whoever connects, which is main's SCHED_OTHER: with everything either side
+// of it real-time (the kernel's SDIO threads at 50, read 40, send 30), each
+// slice still waited its turn behind the image, telemetry and log threads.
+// So the connect is made at the priority the reader is to have: above the two
+// video threads that wait on it, below the kernel's interrupt threads. Its work
+// is a frame split and a wake-up; events are only queued there (radio.c).
+// The library's heartbeat inherits it too: one empty frame every 120 ms.
+#define REPLY_PRIO 45
+
+static int connect_host(void) {
+    int policy = SCHED_OTHER;
+    struct sched_param was = { 0 }, sp = { .sched_priority = env_int("KA_REPLY_PRIO", REPLY_PRIO) };
+    int raised = 0;
+    if (sp.sched_priority > 0 && !pthread_getschedparam(pthread_self(), &policy, &was)) {
+        const int r = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+        raised = r == 0;
+        if (r) printf("sched: radio replies: SCHED_FIFO %d refused (%s), keeping SCHED_OTHER\n",
+                      sp.sched_priority, strerror(r));
+    }
+    const int r = bb_host_connect(&bb_host, NULL, 0);
+    if (raised) pthread_setschedparam(pthread_self(), policy, &was);
+    return r;
+}
+
 // Connect on first use; 0 once connected.
 static int ensure_connected(void) {
     pthread_mutex_lock(&conn_mtx);
     if (!bb_dev) {
         bb_dev_list_t *list = NULL;
-        if (!bb_host && bb_host_connect(&bb_host, NULL, 0) != 0) {
+        if (!bb_host && connect_host() != 0) {
             bb_host = NULL;
         } else if (bb_dev_getlist(bb_host, &list) > 0) {
             bb_dev = bb_dev_open(list[0]);
