@@ -662,10 +662,16 @@ static void *read_thread(void *arg) {
         // the resume: at the usual 50 ms the ring could sit drained with
         // the encoder still stopped. Unpaused (and always, cap off) the
         // wait is today's 50 ms.
+        const uint64_t t_ask = mono_us();
         int r = stream_get(payload + stash_len, PKT_MAX - HDR - ext - 4 - stash_len, &f,
                            ringcap.paused ? 2 : 50);
         uint64_t t_got = mono_us();
         if (r < 1) {
+            // Paused, an empty wait is what is expected, and the wait
+            // was the 2 ms: 5 more here made the resume check, and a
+            // strip still coming out of the encoder, wait up to 7. Not
+            // where the read came back at once - this thread is FIFO.
+            if (r == 0 && ringcap.paused && t_got - t_ask >= 1000) continue;
             shared.venc_get_fail++;
             usleep(5000);
             continue;
