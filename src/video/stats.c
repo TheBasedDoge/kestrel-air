@@ -6,6 +6,8 @@
 // (video_verbose in encoder.c and video.c).
 #include "video/stats.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -28,7 +30,7 @@
 // capture (MPP PTS, CLOCK_MONOTONIC) -> out of the encoder -> the sender
 // picks it up -> the radio has taken it (write acknowledged).
 #define TSTAT 4096
-//
+
 // Two windows: the video threads write one while a thread of its own prints
 // the other (tstat_hand_over). Printing is some 35 sorts and as many log lines;
 // done by the send thread, as it was, a slice every 5 s waited behind it.
@@ -73,23 +75,66 @@ typedef struct { int first[TSTAT], last[TSTAT], queue[TSTAT], write[TSTAT], nf, 
                 int pkt_len[4][TSTAT]; int npkt[4];
                 unsigned pkt_over[4];
                 int pkt_tail[TSTAT]; int npkt_tail;
-                int pkt_w1[TSTAT], pkt_w2[TSTAT]; int npkt_w1, npkt_w2; } tstat_win;
+                int pkt_w1[TSTAT], pkt_w2[TSTAT]; int npkt_w1, npkt_w2;
+                int users; } tstat_win;     // functions below that are in it now
 static tstat_win win[2] = { { .seq_first = -1, .seq_last = -1 }, { .seq_first = -1, .seq_last = -1 } };
 static tstat_win *cur = &win[0];               // the one being written
-// Each function looks once and stays with what it found.
-#define TS_NOW tstat_win *const w = __atomic_load_n(&cur, __ATOMIC_ACQUIRE)
+// Each function looks once, stays with what it found and is counted in it for
+// as long: the printer starts on a window when nobody is left in it, so a video
+// thread put off the CPU in the middle of a figure is waited for, not raced.
+static tstat_win *win_enter(void) {
+    for (;;) {
+        tstat_win *const w = __atomic_load_n(&cur, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&w->users, 1, __ATOMIC_SEQ_CST);
+        if (w == __atomic_load_n(&cur, __ATOMIC_SEQ_CST)) return w;
+        __atomic_sub_fetch(&w->users, 1, __ATOMIC_SEQ_CST);     // handed over in between
+    }
+}
+static void win_leave(tstat_win *const *w) { __atomic_sub_fetch(&(*w)->users, 1, __ATOMIC_SEQ_CST); }
+#define TS_NOW __attribute__((cleanup(win_leave))) tstat_win *const w = win_enter()
 #define ts (*w)
 
-// The printed block, put together here and given to stdout in one piece: a
-// video thread with a line of its own to log does not wait for all of it.
+// The printed block, put together here and written out in one go, not through
+// stdout: its lock is not held against a line somebody else has to say.
 static char text[16384];
 static size_t text_n;
+static unsigned text_cut;                      // lines that did not fit
 __attribute__((format(printf, 1, 2))) static void say(const char *fmt, ...) {
     va_list a;
     va_start(a, fmt);
-    const int n = vsnprintf(text + text_n, sizeof(text) - text_n, fmt, a);
+    const size_t room = sizeof(text) - text_n;
+    const int n = vsnprintf(text + text_n, room, fmt, a);
     va_end(a);
-    if (n > 0) text_n += (size_t)n < sizeof(text) - text_n ? (size_t)n : sizeof(text) - text_n - 1;
+    if (n < 0) return;
+    if ((size_t)n < room) text_n += (size_t)n;
+    else { text[text_n] = 0; text_cut++; }     // not there at all, rather than half
+}
+
+// Whole lines at a time, at most PIPE_BUF: such a write into a pipe is not
+// mixed with anyone else's.
+static void text_out(void) {
+    if (text_cut) {
+        static const char cut[] = "video: LINES MISSING FROM THE BLOCK ABOVE, it did not fit\n";
+        if (text_n > sizeof(text) - sizeof(cut)) {
+            text_n = sizeof(text) - sizeof(cut);
+            while (text_n && text[text_n - 1] != '\n') text_n--;
+        }
+        memcpy(text + text_n, cut, sizeof(cut) - 1);
+        text_n += sizeof(cut) - 1;
+    }
+    for (size_t at = 0; at < text_n;) {
+        size_t n = text_n - at;
+        if (n > PIPE_BUF) {
+            for (n = PIPE_BUF; n && text[at + n - 1] != '\n'; n--) {}
+            if (!n) n = PIPE_BUF;
+        }
+        const ssize_t w = write(STDOUT_FILENO, text + at, n);
+        if (w > 0) at += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else break;
+    }
+    text_n = 0;
+    text_cut = 0;
 }
 
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
@@ -336,11 +381,15 @@ static int pr_running;
 static bytecap_window bc_win;
 static int pr_lat[1024], pr_nlat;
 static uint32_t pr_partial, pr_lost;
+#define WINDOW_US 5000000
 
 // One window's 5 s lines, and the window empty again for its next turn.
 static void tstat_print(tstat_win *w, uint64_t end) {
     image_isp_info isp;
     image_get_info(&isp);
+    // The video stopped in the middle of it, or the printer was held up.
+    if (end - ts.t0 >= WINDOW_US + WINDOW_US / 10)
+        say("video: THE WINDOW BELOW IS %.1f s LONG, NOT 5\n", (end - ts.t0) / 1e6);
     // Run 47: one instantaneous sample at print time, not a window
     // statistic; cap/antiflicker name what bounded it (0 cap: the
     // tuning table's own, 10 ms before gain, 16.5 ms in the dark).
@@ -744,8 +793,7 @@ static void tstat_print(tstat_win *w, uint64_t end) {
     ts.nf = ts.nl = ts.nq = 0; ts.ns[0] = ts.ns[1] = ts.ns[2] = ts.ns[3] = 0;
     ts.seq_first = ts.seq_last = -1;
     ts.t0 = 0;
-    fwrite(text, 1, text_n, stdout);
-    text_n = 0;
+    text_out();
 }
 
 static void *print_thread(void *arg) {
@@ -759,7 +807,7 @@ static void *print_thread(void *arg) {
         tstat_win *w = pr_win;
         const uint64_t end = pr_end;
         pthread_mutex_unlock(&pr_mtx);
-        usleep(20000);       // a video thread that had just looked is done with it by then
+        while (__atomic_load_n(&w->users, __ATOMIC_SEQ_CST)) usleep(1000);     // win_enter
         tstat_print(w, end);
         pthread_mutex_lock(&pr_mtx);
         pr_win = NULL;
@@ -781,7 +829,7 @@ void tstat_start(void) {
 
 // The window is 5 s old: the other one from here, this one to the printer. Never
 // waits: with the printer still on the last one it is tried again at the next
-// slice, the window then a little longer (its lines say how long).
+// slice, and the longer window's block says so.
 static void tstat_hand_over(tstat_win *w, uint64_t end) {
     if (pthread_mutex_trylock(&pr_mtx)) return;
     if (!pr_win) {
@@ -823,5 +871,5 @@ void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int las
     }
     if (ts.nq < TSTAT) { ts.queue[ts.nq] = (int)(start - got); ts.write[ts.nq++] = (int)(end - start); }
     if (!ts.t0) ts.t0 = end;
-    if (end - ts.t0 >= 5000000) tstat_hand_over(w, end);
+    if (end - ts.t0 >= WINDOW_US) tstat_hand_over(w, end);
 }
