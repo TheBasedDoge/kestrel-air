@@ -927,20 +927,20 @@ static void *read_thread(void *arg) {
 // With a send window above 1 (--bb-window, or Ring Cap on): send without
 // waiting for this packet's acknowledgement (the radio acknowledges in
 // order; only the window limit makes us wait).
+// Both: the bytes the radio has queued, less than n where the rest failed, or -1.
 static int stream_send_async(uint8_t *p, uint32_t n) {
     if (!radio_connected()) return -1;
-    return bbc_write_async(&radio_video, p, n, video_send_window(), 1500) == 0 ? (int)n : -1;
+    return bbc_write_async(&radio_video, p, n, video_send_window(), 1500);
 }
 
 static int stream_send(uint8_t *p, uint32_t n) {
     uint32_t off = 0;
-    while (off < n) {
-        if (!radio_connected()) return -1;
+    while (off < n && radio_connected()) {
         int w = bbc_write_slice(&radio_video, p + off, n - off, 1500);
-        if (w <= 0) return -1;
+        if (w <= 0) break;
         off += (uint32_t)w;
     }
-    return (int)n;
+    return off ? (int)off : -1;
 }
 
 static void *send_thread(void *arg) {
@@ -1138,11 +1138,12 @@ static void *send_thread(void *arg) {
         // not in hand (video/chipsample.h): a round trip the slice, and
         // everything behind it, used to wait for. Two askers: Ring Cap's
         // age sum, and the backlog check that trims the rate, once in 50 ms
-        // after a picture's last slice. One answer does for both.
+        // after a picture's last slice. Both let a waiting slice go first.
+        // One answer does for both.
         const uint32_t now = raw_ms();
         const int check_backlog =
             cfg_get("video_strategy", 0) != 2 && (fc_bitmap & 1) &&
-            now - last_check > 0x31 &&
+            backlog_due(ring_count(), now - last_check) &&
             (slice_flags & (KA_SLICE_MORE | KA_SLICE_LAST)) != KA_SLICE_MORE;
         const uint64_t ask_us = mono_us();
         if (!radio_connected() ||

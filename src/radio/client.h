@@ -58,6 +58,7 @@ int bbc_write(bbc_sock *s, const void *data, uint32_t len, int timeout_ms);
 // len where it refused a write, the rest for the caller to send again - or -1.
 // KA_WRITE_BATCH=0: bbc_write, one write at a time, as stock.
 int bbc_write_slice(bbc_sock *s, const void *data, uint32_t len, int timeout_ms);
+int bbc_write_batch(void);   // which of the two it is: 1 back to back, 0 one at a time
 
 // The ioctl session: one connection of its own for every get (0x01xxxxxx)
 // and set (0x02xxxxxx) request, as stock keeps it. bbc_ioctl returns the
@@ -74,9 +75,10 @@ int bbc_ioctl(bbc_ioctl_conn *c, uint32_t req, const void *in, uint32_t inlen,
 
 // Pipelined writes: send without waiting for this write's acknowledgement,
 // waiting only while `window` writes are already unacknowledged (up to
-// timeout_ms). Acknowledgements are matched in order. Returns 0 when sent,
-// -1 on a timeout or a dead connection (the data was not sent). Stock
-// never does this: it waits for every acknowledgement (bbc_write).
+// timeout_ms). Acknowledgements are matched in order. Returns the bytes the
+// radio took from the start, less than len where a timeout or a dead
+// connection stopped it there, or -1 for none. Stock never does this: it
+// waits for every acknowledgement (bbc_write).
 int bbc_write_async(bbc_sock *s, const void *data, uint32_t len, int window, int timeout_ms);
 // Copy out and reset the write -> ack latencies (us) gathered so far.
 int bbc_take_latencies(bbc_sock *s, int *out, int max, uint32_t *partial, uint32_t *lost);

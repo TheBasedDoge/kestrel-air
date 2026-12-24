@@ -185,13 +185,24 @@ int bbc_write(bbc_sock *s, const void *data, uint32_t len, int timeout_ms) {
 // ar_libre measured the wait it saves on an air unit's SDIO: the next piece of
 // a slice went ~1.1 ms after the last one (p90 1.8), back to back 0.7 (p90
 // 1.0). Open8030 as an air unit queues five writes on the video port. A radio
-// that queues one (stock) refuses a write that comes too soon, nothing lost:
-// the library then goes by the radio's own count, and the caller sends the
-// rest again.
+// that queues one (stock) refuses a write that comes too soon, and one that
+// queues five the sixth: nothing is lost - the library then goes by the radio's
+// own count, and the caller sends the rest again - but the refused write's time
+// on the bus is. How often is on the 5 s "pkt size" line (stats.c).
 int bbc_write_slice(bbc_sock *s, const void *data, uint32_t len, int timeout_ms) {
+    static int said;
+    const int batch = bbc_write_batch();
+    if (!said) {
+        said = 1;
+        printf("radio: a slice's writes go %s\n", batch ? "back to back" : "one at a time (KA_WRITE_BATCH=0)");
+    }
+    return write_one(s, data, len, timeout_ms, batch);
+}
+
+int bbc_write_batch(void) {
     static int batch = -1;
     if (batch < 0) batch = env_int("KA_WRITE_BATCH", 1) != 0;
-    return write_one(s, data, len, timeout_ms, batch);
+    return batch;
 }
 
 int bbc_ioctl_connect(bbc_ioctl_conn *c) {
@@ -215,10 +226,10 @@ int bbc_write_async(bbc_sock *s, const void *data, uint32_t len, int window, int
     uint32_t off = 0;
     while (off < len) {
         int w = bbc_write_slice(s, p + off, len - off, timeout_ms);
-        if (w <= 0) return -1;
+        if (w <= 0) break;
         off += (uint32_t)w;
     }
-    return 0;
+    return off ? (int)off : -1;
 }
 
 int bbc_take_latencies(bbc_sock *s, int *out, int max, uint32_t *partial, uint32_t *lost) {

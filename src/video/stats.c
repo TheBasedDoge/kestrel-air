@@ -346,12 +346,16 @@ static void tstat_print(tstat_win *w, uint64_t end) {
     // tuning table's own, 10 ms before gain, 16.5 ms in the dark).
     // iso reads 0 where the backend does not report it (the P1) -
     // say so instead of printing a fake ISO 0.
+    // chip-ask: when the radio's queue was asked for. After the write
+    // (video/chipsample.h) the slice no longer waits for the answer, so the
+    // queue times (KA_H_T_QUEUE with them) and the chip TX queue are not to be
+    // compared with a build that has no such word here.
     if (isp.iso > 0)
-        say("video: timing (5 s) pic seq %d..%d: exposure now %u us (cap %u us, antiflicker %d Hz), iso %.0f\n",
+        say("video: timing (5 s) pic seq %d..%d: exposure now %u us (cap %u us, antiflicker %d Hz), iso %.0f, chip-ask after-write\n",
                ts.seq_first, ts.seq_last,
                isp.exp_time_us, image_max_exposure_us, image_antiflicker_hz(), isp.iso * 100);
     else
-        say("video: timing (5 s) pic seq %d..%d: exposure now %u us (cap %u us, antiflicker %d Hz), iso n/a\n",
+        say("video: timing (5 s) pic seq %d..%d: exposure now %u us (cap %u us, antiflicker %d Hz), iso n/a, chip-ask after-write\n",
                ts.seq_first, ts.seq_last,
                isp.exp_time_us, image_max_exposure_us, image_antiflicker_hz());
     tstat_line("capture -> first slice out", ts.first, ts.nf);
@@ -692,14 +696,19 @@ static void tstat_print(tstat_win *w, uint64_t end) {
                 w2_50 = tstat_pct_sorted(ts.pkt_w2, ts.npkt_w2, 500) / 1000.0;
                 w2_95 = tstat_pct_sorted(ts.pkt_w2, ts.npkt_w2, 950) / 1000.0;
             }
+            // Back to back, a write the radio took only part of is one it
+            // refused: its queue was full, and the rest was sent again.
+            char batch[48] = "off";
+            if (bbc_write_batch()) snprintf(batch, sizeof(batch), "on, %u refused, %u failed", pr_partial, pr_lost);
             say("  pkt size: strip len KB p50 %.1f/%.1f/%.1f/%.1f p95 %.1f/%.1f/%.1f/%.1f max %.1f, "
                    "over-write-max %u/%u/%u/%u of %u, tail B p50 %d p95 %d, "
-                   "write ms 1-write p50 %.2f p95 %.2f (n=%d) 2-write p50 %.2f p95 %.2f (n=%d)\n",
+                   "write ms 1-write p50 %.2f p95 %.2f (n=%d) 2-write p50 %.2f p95 %.2f (n=%d), "
+                   "batch %s\n",
                    p50[0], p50[1], p50[2], p50[3],
                    p95[0], p95[1], p95[2], p95[3], mx / 1024.0,
                    ts.pkt_over[0], ts.pkt_over[1], ts.pkt_over[2], ts.pkt_over[3],
                    tot, tail50, tail95, w1_50, w1_95, ts.npkt_w1,
-                   w2_50, w2_95, ts.npkt_w2);
+                   w2_50, w2_95, ts.npkt_w2, batch);
             ts.npkt[0] = ts.npkt[1] = ts.npkt[2] = ts.npkt[3] = 0;
             ts.pkt_over[0] = ts.pkt_over[1] = ts.pkt_over[2] = ts.pkt_over[3] = 0;
             ts.npkt_tail = ts.npkt_w1 = ts.npkt_w2 = 0;
@@ -717,7 +726,7 @@ static void tstat_print(tstat_win *w, uint64_t end) {
         tstat_line(name, ts.phase, ts.nph);
         ts.nph = 0;
     }
-    if (pr_nlat || pr_partial || pr_lost) {
+    if (video_send_window() > 1 && (pr_nlat || pr_partial || pr_lost)) {
         tstat_line("write -> radio ack", pr_lat, pr_nlat);
         if (pr_partial || pr_lost) say("  %u partial acknowledgements, %u writes never acknowledged\n", pr_partial, pr_lost);
     }
@@ -782,10 +791,7 @@ static void tstat_hand_over(tstat_win *w, uint64_t end) {
         next->tdd_period_us = ts.tdd_period_us;
         next->tdd_vlen_us = ts.tdd_vlen_us;
         video_byte_cap_window_take(&bc_win);
-        pr_nlat = 0;
-        pr_partial = pr_lost = 0;
-        if (video_send_window() > 1)
-            pr_nlat = bbc_take_latencies(&radio_video, pr_lat, 1024, &pr_partial, &pr_lost);
+        pr_nlat = bbc_take_latencies(&radio_video, pr_lat, 1024, &pr_partial, &pr_lost);
         if (pr_running) {
             __atomic_store_n(&cur, next, __ATOMIC_RELEASE);
             pr_win = w;
