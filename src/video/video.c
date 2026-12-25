@@ -87,6 +87,12 @@ static int fps_coef = 10;
 static volatile int ring_cap_ms;
 static ringcap_state ringcap;              // the read thread's alone
 static ringcap_pace rate_pace;             // and its last step of the rate
+static int trim_owed;                      // a trip's trim, not taken yet
+// A step of the read thread's now? Not while a trip's trim is owed: that one is next,
+// or a climb that comes round again after 100 ms took each turn before it.
+static int rate_step(uint64_t now_us) {
+    return !trim_owed && ringcap_step(&rate_pace, ringcap.paused, now_us);
+}
 volatile unsigned ringcap_pauses, ringcap_pause_ms;
 volatile unsigned ringcap_stale_pics, ringcap_stale_slices;
 volatile unsigned ringcap_dropped_capture;
@@ -388,7 +394,6 @@ int video_send_window(void) {
 // thread calls it. A resume enables directly only where nothing else
 // holds the input paused.
 static void ring_cap_poll(void) {
-    static int trim_owed;                  // a trip's trim, not taken yet
     int cap = ring_cap_ms;
     if (!cap && !ringcap.paused) { trim_owed = 0; return; }   // off, and holding nothing: today
     uint64_t now = mono_us();
@@ -454,7 +459,7 @@ static void cache_monitor(void) {
         __atomic_or_fetch(&busy, 2, __ATOMIC_RELAXED);
     } else if (n >= 10) {
         if (!(fc_bitmap & 8)) return;
-        const int step = cnt5 == 0 && ringcap_step(&rate_pace, ringcap.paused, now);
+        const int step = cnt5 == 0 && rate_step(now);
         if (step) {
             if (video_verbose) printf("video: bitrate down, %d pictures queued in the encoder\n", n);
             venc_down(1);
@@ -472,7 +477,7 @@ static void cache_monitor(void) {
             __atomic_or_fetch(&busy, 2, __ATOMIC_RELAXED);
         } else if (fb && v > fb * 11 / 10) {
             if (video_verbose) printf("video: bitrate down, local backlog (%d)\n", c);
-            if (c > 3 && ringcap_step(&rate_pace, ringcap.paused, now)) { c = 0; venc_down(1); }
+            if (c > 3 && rate_step(now)) { c = 0; venc_down(1); }
             c++;
         }
     }
@@ -632,7 +637,7 @@ static void *read_thread(void *arg) {
         int cur = venc_kbps, want = radio_tgt_bitrate();
         if (cur < want) {
             cnt++;
-            if ((cnt == 1 || cnt > (first ? 20 : 48)) && ringcap_step(&rate_pace, ringcap.paused, mono_us())) {
+            if ((cnt == 1 || cnt > (first ? 20 : 48)) && rate_step(mono_us())) {
                 if (radio_retx_too_many()) {
                     int nk = (int)((double)cur - (double)want * 0.1);
                     if (nk >= want / 2) set_venc_bitrate(0, nk, 3);
@@ -916,7 +921,7 @@ static void *read_thread(void *arg) {
             if (f.frame_end) {
                 int tgt = radio_tgt_bitrate();
                 uint32_t lim = (uint32_t)((int)(tgt / (fps * 8.0) * 1024.0)) * 12 / 10;
-                if (p_bytes > lim && ringcap_step(&rate_pace, ringcap.paused, mono_us())) {
+                if (p_bytes > lim && rate_step(mono_us())) {
                     if (video_verbose) printf("video: bitrate down, picture of %u bytes over the target %u\n", p_bytes, lim);
                     venc_down(1);
                 }

@@ -110,10 +110,14 @@ static inline int ringcap_eval(ringcap_state *s, int cap_ms, int64_t head_age_us
 // paced by counting its passes, one a slice. With the input paused there are no
 // slices, only the resume's empty looks every 2 ms: counted alone, a backlog of
 // 10-15 would take the rate to its floor in some 280 ms. So paused, a step also
-// waits until this long after the last one, whichever of them it was. That is
+// waits until this long after the last one, whichever of them it was. A trip's
+// trim that has to wait is the next one: no other takes its turn, so it comes at the
+// first pass after those 100 ms (or a target's fall starts them again). That is
 // all of the read thread's own; what is not one of them, and can come closer:
 // - the target going down: followed at once, and the next step counts from it
-// - the radio thread's, at an MCS step (video_scale_bitrate)
+// - the radio thread's, as the MCS falls (its set_bitrate hook, video_set_bitrate)
+// - what the ground asks for (its command 0x26, video_scale_bitrate) and board.c's
+//   debug bitrate
 // - the send thread's trim at the radio's backlog: it comes with a slice sent,
 //   once in 50 ms at the most, paused or not.
 // (The Lite's encoder.c holds any two changes at one MCS 100 ms apart besides;

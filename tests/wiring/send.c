@@ -27,19 +27,24 @@ static volatile unsigned got;
 static volatile int stepping;                  // the rate moves (else: a fixed one)
 static volatile int whole;                     // one-slice pictures, no strips
 static volatile int input_on = 1, in_pipe;     // the encoder's input, and what it still holds
+static volatile int pipe_slices = 14;
+static volatile unsigned passes;               // of the read thread since its last step
+static volatile int pipe_us = 25000;           // ...and gives a slice of each time
+static volatile int keyframes;                 // (Ring Cap drops an old picture whole, but no keyframe)
 int stream_get(uint8_t *dst, uint32_t room, vframe *out, int timeout_ms) {
     (void)timeout_ms;
+    passes++;
+    if (!input_on && in_pipe <= 0) { usleep(1000); return 0; }
     usleep(4000);
     if (!input_on) {                           // off: what it was at still comes, slowly
-        if (in_pipe <= 0) return 0;
         in_pipe--;
-        usleep(25000);
+        usleep((useconds_t)pipe_us);
     }
     static unsigned pic, strip;
     const uint32_t len = strip & 1 ? 25000 : 12000;
     if (len > room) return 0;
     memset(dst, 0x5a, len);
-    out->type = 0; out->len = len; out->strip = !whole; out->strip_ov = whole ? 0 : 16;
+    out->type = keyframes; out->len = len; out->strip = !whole; out->strip_ov = whole ? 0 : 16;
     out->pts = mono_us() - 5000;
     out->frame_end = strip == 3;
     if (++strip == 4) { strip = 0; pic++; }
@@ -56,8 +61,10 @@ static uint32_t slice_left;
 static arlink_write_cb told;
 static void *told_arg;
 static volatile int slow_us;                   // what each write takes
+static volatile int stall, stall_at_climb;     // that many are held up; as the rate climbs
 static int take(const uint8_t *p, uint32_t len, int back_to_back) {
-    if (slow_us) usleep((useconds_t)slow_us);
+    if (stall > 0) { stall--; usleep(80000); }
+    else if (slow_us) usleep((useconds_t)slow_us);
     if (!slice_left) {                         // a packet starts: its header says how long
         uint32_t pl;
         memcpy(&pl, p + KA_PKT_START + KA_H_LEN, 4);
@@ -114,7 +121,11 @@ int radio_ringbuf_left(void) {
 // The read thread's by why: each on the one clock (rate_pace), and while Ring Cap
 // holds the input at least 100 ms after the last, by that clock's own times - but
 // for the target's own fall (4).
-static volatile unsigned steps[8], steps_paused[8], unstamped, too_close;
+// The three own trims (1) are told apart by what else can be at the time: own.
+enum { OVERSIZED, BACKLOG, RELAY, OWN };
+static volatile unsigned steps[8], steps_paused[8], unstamped, too_close, before_a_trip, waited, climb_ready;
+static volatile unsigned own_paused[OWN];
+static volatile int own;
 static void step(int why, int kbps) {
     static uint64_t last;
     if (why == 5) { trims++; return; }         // the send thread's
@@ -123,10 +134,18 @@ static void step(int why, int kbps) {
     if (at == last) unstamped++;
     if (ringcap.paused) {
         steps_paused[why]++;
+        if (why == 1) own_paused[own]++;
+        if (trim_owed && why != 4) before_a_trip++;     // (its own has cleared it by now)
+        if (why == 6 && at - ringcap.pause_since_us > 1000) {
+            waited++;
+            if (passes > 50) climb_ready++;    // the climb's turn too, it counts 48
+        }
         if (why != 4 && at - last < 100000) too_close++;
     }
     rate_pace.last_us = last = at - 1;         // told from one in the same microsecond
     steps[why]++;
+    passes = 0;
+    if (why == 3 && !ringcap.paused && stall_at_climb) stall = 12;
     venc_kbps = kbps < 5000 ? 5000 : kbps;
 }
 void set_venc_bitrate(int f, int kbps, int why) { (void)f; step(why, kbps); }
@@ -139,8 +158,9 @@ int radio_throughput(void) { return 45000; }
 void radio_bytecap_rates(int *a, int *b, int *c) { if (a) *a = 45000; if (b) *b = TGT_KBPS; if (c) *c = TGT_KBPS; }
 int radio_mcs(void) { return 8; }
 int radio_reconnect_count(void) { return 0; }
-int radio_relay_mode(void) { return 0; }
-int radio_relay_vbuf(void) { return 0; }
+static volatile int relay_vbuf;                // a relay's own backlog, 0: no relay
+int radio_relay_mode(void) { return relay_vbuf > 0; }
+int radio_relay_vbuf(void) { return relay_vbuf; }
 int radio_relay_bb_left(void) { return 0; }
 void radio_retx_snapshot(int *b, int *f) { *b = *f = 0; }
 int radio_retx_too_many(void) { return 0; }
@@ -152,7 +172,7 @@ int radio_wireless_time(uint32_t *ms) { *ms = (uint32_t)(mono_us() / 1000); retu
 int frameclock_ap_us(uint64_t t, uint64_t *ap) { *ap = t; return 0; }
 int frameclock_frame(double *p, double *f, unsigned *g) { (void)p; (void)f; (void)g; return -1; }
 double frameclock_video_len_us(void) { return 0; }
-int cfg_get(const char *k, int d) { return !strcmp(k, "ch0_fps") ? 60 : d; }
+int cfg_get(const char *k, int d) { return !strcmp(k, "ch0_fps") ? (stepping ? 120 : 60) : d; }   // (120: fc_bitmap is the test's)
 int echo_is_on(void) { return 0; }
 uint64_t echo_record_load(void) { return 0; }
 void ground_link_event(void) {}
@@ -163,7 +183,7 @@ void tune_poll(void) {}
 int venc_create(int k) { venc_kbps = k; venc_fps = 60; return 0; }
 int venc_start(void) { venc_running = 1; return 0; }
 void venc_stop_destroy(void) { venc_running = 0; }
-void venc_input_enable(int e) { if (input_on && !e) in_pipe = 9; input_on = e; }
+void venc_input_enable(int e) { if (input_on && !e) in_pipe = pipe_slices; input_on = e; }
 uint8_t video_features(void) { return 0; }
 int video_kbps(void) { return venc_kbps; }
 int video_tgt_fps(void) { return 60; }
@@ -256,16 +276,49 @@ static int pace(void) {
     WAIT(slices_done > 4);
     video_set_ring_cap(4);
     stepping = 1;
-    for (int i = 0; i < 6000 && (steps[6] < 12 || steps_paused[1] < 4 || steps[3] < 3 || steps[4] < 3); i++) {
-        slow_us = i / 40 % 2 ? 40000 : 0;      // 0.4 s it does not, 0.4 s it does
+    // One kind of the own trims at a time (fc_bitmap: 2 the oversized, 8 the backlog
+    // of 10 to 15), until each has come while the input was held. The target is where
+    // the rate cannot go under (step()), so there is no climb between them.
+    tgt_kbps = 5000;
+    for (own = 0; own < OWN; own++) {
+        fc_bitmap = own == OVERSIZED ? 2 : own == BACKLOG ? 8 : 0;
+        keyframes = own != OVERSIZED;
+        pipe_us = own == BACKLOG ? 1000 : 25000;   // all at once: a ring of ten and more
+        relay_vbuf = own == RELAY ? 5000 * 128 / 60 * 3 / 2 : 0;
+        for (int i = 0; i < 6000 && own_paused[own] < 4; i++) {
+            slow_us = i / 80 % 2 ? 40000 : 0;      // 0.8 s it does not keep up, 0.8 s it does
+            usleep(10000);
+        }
+        CHECK(own_paused[own] >= 4);
+    }
+    // The climb, in long pauses with nothing coming in, and trims owed by its side:
+    // the radio is held up right after a step of it, so the trip's has to wait.
+    own = 0;
+    fc_bitmap = 0;
+    relay_vbuf = 0;
+    pipe_us = 0;
+    pipe_slices = 2;
+    tgt_kbps = TGT_KBPS;
+    slow_us = 0;
+    stall_at_climb = 1;
+    WAIT(climb_ready >= 8 || before_a_trip);
+    stall_at_climb = 0;
+    pipe_slices = 14;
+    keyframes = 0;
+    pipe_us = 25000;
+    fc_bitmap = 2;
+    relay_vbuf = 0;
+    for (int i = 0; i < 6000 && (steps[6] < 12 || steps[3] < 3 || steps[4] < 3); i++) {
+        slow_us = i / 40 % 2 ? 40000 : 0;
         tgt_kbps = i % 50 < 3 ? 3000 : TGT_KBPS;    // under the least the rate goes to here
         usleep(10000);
     }
-    CHECK(steps[6] >= 12 && steps_paused[1] >= 4 && steps[3] >= 3 && steps[4] >= 3);
+    CHECK(steps[6] >= 12 && steps[3] >= 3 && steps[4] >= 3);
     CHECK(!unstamped);
     CHECK(!too_close);
-    if (bad) dprintf(2, "steps: climb %u, target %u, own %u (%u paused), trips %u; %u off the clock, %u too close\n",
-                     steps[3], steps[4], steps[1], steps_paused[1], steps[6], unstamped, too_close);
+    CHECK(!before_a_trip);
+    if (bad || getenv("KA_SHOW")) dprintf(2, "steps: climb %u (%u paused), target %u, own paused %u oversized %u backlog %u relay, trips %u (%u that waited, %u with the climb ready); %u off the clock, %u too close, %u before an owed trim\n",
+                     steps[3], steps_paused[3], steps[4], own_paused[0], own_paused[1], own_paused[2], steps[6], waited, climb_ready, unstamped, too_close, before_a_trip);
     unlink(path);
     return bad != 0;
 }
