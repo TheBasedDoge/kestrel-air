@@ -25,11 +25,14 @@ int video_send_window(void) { return 1; }
 int bbc_write_batch(void) { return 1; }
 int bbc_take_latencies(bbc_sock *s, int *o, int m, bbc_write_counts *c) { (void)s; (void)o; (void)m; memset(c, 0, sizeof *c); return 0; }
 
-static int blocks(void) {
+// How often the log says it; and until it does, however long that takes here.
+static int times(const char *what) {
     int n = 0;
-    for (const char *p = log_text(); (p = strstr(p, "video: timing (5 s)")); p++) n++;
+    for (const char *p = log_text(); (p = strstr(p, what)); p++) n++;
     return n;
 }
+static int blocks(void) { return times("video: timing (5 s)"); }
+#define WAIT(c) do { for (int w_ = 0; w_ < 1200 && !(c); w_++) usleep(50000); CHECK(c); } while (0)
 static void slice(uint64_t t) { tstat_add(t - 9000, t - 4000, t - 3000, t, 1, 0, 1); }
 
 int main(void) {
@@ -45,7 +48,9 @@ int main(void) {
     usleep(1100000);
     slice(1000000 + WINDOW_US + 200);
     CHECK(blocks() == 0);
-    CHECK(strstr(log_text(), "NO TIMING LINES: 1 thread still in the window handed over 1.1 s ago"));
+    double ago = 0;
+    const char *no = strstr(log_text(), "NO TIMING LINES: 1 thread still in the window handed over ");
+    CHECK(no && sscanf(no, "NO TIMING LINES: 1 thread still in the window handed over %lf s ago", &ago) == 1 && ago >= 1.0);
     win_leave(&in);
     slice(1000000 + WINDOW_US + 300);
     CHECK(blocks() == 1);
@@ -54,13 +59,10 @@ int main(void) {
     tstat_start();
     in = win_enter();
     slice(1000000 + 2 * WINDOW_US + 1000);
-    usleep(1300000);
+    WAIT(times("NO TIMING LINES") >= 2);
     CHECK(blocks() == 1);
-    const char *l = strstr(log_text(), "NO TIMING LINES");
-    CHECK(l && strstr(l + 1, "NO TIMING LINES"));
     win_leave(&in);
-    usleep(100000);
-    CHECK(blocks() == 2);
+    WAIT(blocks() == 2);
     unlink(path);
     dprintf(2, "timing window: %s\n", bad ? "FAILED" : "ok");
     return bad != 0;

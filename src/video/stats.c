@@ -383,6 +383,8 @@ static bytecap_window bc_win;
 static int pr_lat[1024], pr_nlat;
 static bbc_write_counts pr_writes;
 #define WINDOW_US 5000000
+#define WRITES_FMT "pieces %u: %u refused, %u cut, %u unanswered; calls: %u short, %u failed"
+#define WRITES(w) (w).pieces, (w).refused, (w).cut, (w).unanswered, (w).partial, (w).lost
 
 // One window's 5 s lines, and the window empty again for its next turn.
 static void tstat_print(tstat_win *w, uint64_t end) {
@@ -749,16 +751,20 @@ static void tstat_print(tstat_win *w, uint64_t end) {
             say("  pkt size: strip len KB p50 %.1f/%.1f/%.1f/%.1f p95 %.1f/%.1f/%.1f/%.1f max %.1f, "
                    "over-write-max %u/%u/%u/%u of %u, tail B p50 %d p95 %d, "
                    "write ms 1-write p50 %.2f p95 %.2f (n=%d) 2-write p50 %.2f p95 %.2f (n=%d), "
-                   "batch %s, pieces %u: %u refused, %u cut, %u unanswered; calls: %u short, %u failed\n",
+                   "batch %s, " WRITES_FMT "\n",
                    p50[0], p50[1], p50[2], p50[3],
                    p95[0], p95[1], p95[2], p95[3], mx / 1024.0,
                    ts.pkt_over[0], ts.pkt_over[1], ts.pkt_over[2], ts.pkt_over[3],
                    tot, tail50, tail95, w1_50, w1_95, ts.npkt_w1,
                    w2_50, w2_95, ts.npkt_w2, bbc_write_batch() ? "on" : "off",
-                   pr_writes.pieces, pr_writes.refused, pr_writes.cut, pr_writes.unanswered, pr_writes.partial, pr_writes.lost);
+                   WRITES(pr_writes));
             ts.npkt[0] = ts.npkt[1] = ts.npkt[2] = ts.npkt[3] = 0;
             ts.pkt_over[0] = ts.pkt_over[1] = ts.pkt_over[2] = ts.pkt_over[3] = 0;
             ts.npkt_tail = ts.npkt_w1 = ts.npkt_w2 = 0;
+        } else if (pr_writes.pieces || pr_writes.partial || pr_writes.lost) {
+            // Whole pictures, no strips (or none that went): what the radio did
+            // with the writes is said all the same.
+            say("  pkt size: no strips, batch %s, " WRITES_FMT "\n", bbc_write_batch() ? "on" : "off", WRITES(pr_writes));
         }
         ts.nha = ts.nchip = ts.ndepth = 0;
         ts.neff = ts.nchip_age = 0;

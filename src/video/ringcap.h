@@ -105,13 +105,19 @@ static inline int ringcap_eval(ringcap_state *s, int cap_ms, int64_t head_age_us
 }
 
 // The read thread's own steps of the rate - the climb towards the target, the
-// trims at a backlog of its own and at a relay's, Ring Cap's at a trip - are
+// trims at a backlog of its own and at a relay's, at a picture over the target's
+// size, Ring Cap's at a trip - are
 // paced by counting its passes, one a slice. With the input paused there are no
 // slices, only the resume's empty looks every 2 ms: counted alone, a backlog of
 // 10-15 would take the rate to its floor in some 280 ms. So paused, a step also
-// waits until this long after the last one, whichever of them it was. (The send
-// thread's trim at the radio's backlog is not one of them: it comes with a
-// slice sent, once in 50 ms at the most, paused or not.)
+// waits until this long after the last one, whichever of them it was. That is
+// all of the read thread's own; what is not one of them, and can come closer:
+// - the target going down: followed at once, and the next step counts from it
+// - the radio thread's, at an MCS step (video_scale_bitrate)
+// - the send thread's trim at the radio's backlog: it comes with a slice sent,
+//   once in 50 ms at the most, paused or not.
+// (The Lite's encoder.c holds any two changes at one MCS 100 ms apart besides;
+// the AR9311's has no such gate.)
 #define RINGCAP_STEP_US 100000
 typedef struct { uint64_t last_us; } ringcap_pace;
 // A step now? Yes takes it: ask last, when everything else is for it.

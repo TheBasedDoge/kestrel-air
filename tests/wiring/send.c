@@ -2,8 +2,14 @@
 // a radio library that takes, refuses or cuts what it is told to: that a strip
 // goes out in the call it should, that the radio's queue is asked for after it
 // and read against what of it was queued, and that the 5 s line counts what the
-// radio refused. The rules themselves have tests of their own (test_chipsample).
+// radio refused, strips or whole pictures; and, with Ring Cap pausing the input,
+// that the read thread's steps of the rate keep their distance whichever of them
+// comes. The rules themselves have tests of their own (test_chipsample). video.c is
+// taken in whole, for its clock of those steps. Nothing is counted over a time
+// slept, only until enough of it has been: a loaded machine makes this slower, not
+// wrong.
 #include "stubs.h"
+#include "../../src/video/video.c"
 #include "arlink.h"
 #include <errno.h>
 #include <pthread.h>
@@ -18,14 +24,22 @@ volatile uint32_t radio_total_video_send;
 
 // ---- strips out of the encoder: one every 4 ms, 12000-odd bytes and 25000-odd in turn
 static volatile unsigned got;
+static volatile int stepping;                  // the rate moves (else: a fixed one)
+static volatile int whole;                     // one-slice pictures, no strips
+static volatile int input_on = 1, in_pipe;     // the encoder's input, and what it still holds
 int stream_get(uint8_t *dst, uint32_t room, vframe *out, int timeout_ms) {
     (void)timeout_ms;
     usleep(4000);
+    if (!input_on) {                           // off: what it was at still comes, slowly
+        if (in_pipe <= 0) return 0;
+        in_pipe--;
+        usleep(25000);
+    }
     static unsigned pic, strip;
     const uint32_t len = strip & 1 ? 25000 : 12000;
     if (len > room) return 0;
     memset(dst, 0x5a, len);
-    out->type = 0; out->len = len; out->strip = 1; out->strip_ov = 16;
+    out->type = 0; out->len = len; out->strip = !whole; out->strip_ov = whole ? 0 : 16;
     out->pts = mono_us() - 5000;
     out->frame_end = strip == 3;
     if (++strip == 4) { strip = 0; pic++; }
@@ -41,14 +55,16 @@ static volatile uint32_t taken_of_slice;       // of the slice going out, by the
 static uint32_t slice_left;
 static arlink_write_cb told;
 static void *told_arg;
+static volatile int slow_us;                   // what each write takes
 static int take(const uint8_t *p, uint32_t len, int back_to_back) {
+    if (slow_us) usleep((useconds_t)slow_us);
     if (!slice_left) {                         // a packet starts: its header says how long
         uint32_t pl;
         memcpy(&pl, p + KA_PKT_START + KA_H_LEN, 4);
         slice_left = pl + KA_PKT_START + KA_HDR_LEN + p[KA_PKT_START + KA_H_EXT_LEN] + KA_TRAILER_LEN;
         taken_of_slice = 0;
         // Now and then the next slice is ready before this one is out.
-        if (got % 5 == 0) for (const unsigned g = got; got == g;) usleep(200);
+        if (got % 5 == 0 && !stepping) for (const unsigned g = got; got == g;) usleep(200);
     }
     uint32_t took = 0;
     int stopped = 0;
@@ -94,10 +110,31 @@ int radio_ringbuf_left(void) {
     last = now;
     return ahead + (int)taken_of_slice;
 }
-void set_venc_bitrate(int f, int kbps, int why) { (void)f; (void)kbps; if (why == 5) trims++; }
+// ---- the steps of the rate -------------------------------------------------------------
+// The read thread's by why: each on the one clock (rate_pace), and while Ring Cap
+// holds the input at least 100 ms after the last, by that clock's own times - but
+// for the target's own fall (4).
+static volatile unsigned steps[8], steps_paused[8], unstamped, too_close;
+static void step(int why, int kbps) {
+    static uint64_t last;
+    if (why == 5) { trims++; return; }         // the send thread's
+    if (!stepping) return;
+    const uint64_t at = rate_pace.last_us;
+    if (at == last) unstamped++;
+    if (ringcap.paused) {
+        steps_paused[why]++;
+        if (why != 4 && at - last < 100000) too_close++;
+    }
+    rate_pace.last_us = last = at - 1;         // told from one in the same microsecond
+    steps[why]++;
+    venc_kbps = kbps < 5000 ? 5000 : kbps;
+}
+void set_venc_bitrate(int f, int kbps, int why) { (void)f; step(why, kbps); }
+void venc_down(int why) { step(why, venc_kbps * 8 / 10); }
 
 int radio_connected(void) { return 1; }
-int radio_tgt_bitrate(void) { return TGT_KBPS; }
+static volatile int tgt_kbps = TGT_KBPS;
+int radio_tgt_bitrate(void) { return tgt_kbps; }
 int radio_throughput(void) { return 45000; }
 void radio_bytecap_rates(int *a, int *b, int *c) { if (a) *a = 45000; if (b) *b = TGT_KBPS; if (c) *c = TGT_KBPS; }
 int radio_mcs(void) { return 8; }
@@ -122,23 +159,41 @@ void ground_link_event(void) {}
 uint32_t imu_sei(uint8_t *d, uint32_t r, uint64_t p, uint16_t s) { (void)d; (void)r; (void)p; (void)s; return 0; }
 int lat_info(void) { return 1; }
 void roi_update(int o) { (void)o; }
-void venc_down(int r) { (void)r; }
 void tune_poll(void) {}
 int venc_create(int k) { venc_kbps = k; venc_fps = 60; return 0; }
 int venc_start(void) { venc_running = 1; return 0; }
 void venc_stop_destroy(void) { venc_running = 0; }
-void venc_input_enable(int e) { (void)e; }
+void venc_input_enable(int e) { if (input_on && !e) in_pipe = 9; input_on = e; }
 uint8_t video_features(void) { return 0; }
 int video_kbps(void) { return venc_kbps; }
 int video_tgt_fps(void) { return 60; }
 int video_send_stop(void) { return 0; }
 void video_strips_link(int u) { (void)u; }
 
-static void settle(void) { usleep(150000); asked = asked_in_hand = asked_early = trims = 0; }
+#define WAIT(c) do { for (int w_ = 0; w_ < 12000 && !(c); w_++) usleep(5000); CHECK(c); } while (0)
+// Until what was set before it holds for every answer: the second one after it is
+// given with the first one's trim done.
+static void settle(void) {
+    const unsigned a = asked;
+    WAIT(asked >= a + 2);
+    asked = asked_in_hand = asked_early = trims = 0;
+}
+// Of all the 5 s lines so far: the pieces, those refused, the calls that failed.
+static void told_of(unsigned *pieces, unsigned *ref, unsigned *none, unsigned *failed) {
+    *pieces = *ref = *none = *failed = 0;
+    for (const char *l = log_text(); (l = strstr(l, "  pkt size:")); l++) {
+        unsigned p = 0, r = 0, c = 0, n = 0, b = 0, f = 0;
+        const char *e = strchr(l, '\n'), *at = strstr(l, ", pieces ");
+        if (!at || !e || at > e) continue;
+        if (sscanf(at, ", pieces %u: %u refused, %u cut, %u unanswered; calls: %u short, %u failed", &p, &r, &c, &n, &b, &f) != 6) continue;
+        *pieces += p; *ref += r; *none += n; *failed += f;
+    }
+}
 
-static int run(int batch) {
+static int run(int batch, int one_slice) {
     char path[64];
-    snprintf(path, sizeof path, "/tmp/ka-send-%d-%d", batch, (int)getpid());
+    snprintf(path, sizeof path, "/tmp/ka-send-%d-%d-%d", batch, one_slice, (int)getpid());
+    whole = one_slice;
     log_to(path);
     setenv("KA_WRITE_BATCH", batch ? "1" : "0", 1);
     setenv("KA_REPLY_PRIO", "-5", 1);
@@ -151,52 +206,75 @@ static int run(int batch) {
     // slice counted in, there would be one.)
     ahead = LIM - 500;
     settle();
-    usleep(700000);
-    CHECK(slices_done > 50);
+    WAIT(asked >= 40 && slices_done > 50);
     CHECK(batch ? all_calls && !one_calls : one_calls && !all_calls);
-    CHECK(asked >= 5);
     CHECK(!asked_in_hand);
-    CHECK(asked_early <= 1);                   // (one may land as it is being asked)
+    CHECK(asked_early * 10 <= asked);          // (one may land as it is being asked)
     CHECK(!trims);
     ahead = LIM + 500;
-    settle();
-    usleep(400000);
-    CHECK(trims);
+    WAIT(trims);
     // A slice that fails half way: what the radio has of it is in the figure.
-    radio = FAILS_HALF_WAY;
     ahead = LIM - 500;
+    radio = FAILS_HALF_WAY;
     settle();
-    usleep(700000);
-    CHECK(asked >= 5);
+    WAIT(asked >= 8);
     CHECK(!trims);
-    // Pieces refused, in the 5 s line.
+    // Pieces refused, in the 5 s lines: each, not a call's worth as one, and
+    // however many of the windows they fell in.
     radio = REFUSES;
     ahead = 0;
-    usleep(1000000);
+    const unsigned done = slices_done;
+    WAIT(slices_done >= done + 200 && (!batch || refused >= 100));
     radio = TAKES;
-    for (int i = 0; i < 80 && !strstr(log_text(), "  pkt size:"); i++) usleep(50000);
-    const char *l = strstr(log_text(), "  pkt size:");
-    CHECK(l);
-    unsigned pieces = 0, ref = 0, cut = 0, none = 0, brief = 0, failed = 0;
-    l = l ? strstr(l, batch ? "batch on, pieces " : "batch off, pieces ") : NULL;
-    CHECK(l);
-    if (l) sscanf(strstr(l, "pieces"), "pieces %u: %u refused, %u cut, %u unanswered; calls: %u short, %u failed",
-                  &pieces, &ref, &cut, &none, &brief, &failed);
+    unsigned pieces, ref, none, failed;
+    for (int i = 0; i < 1200; i++) {
+        told_of(&pieces, &ref, &none, &failed);
+        if (pieces > 200 && none && failed && ref >= refused) break;
+        usleep(50000);
+    }
     CHECK(pieces > 200);
-    CHECK(ref == refused);                     // each, not a call's worth as one
+    CHECK(ref == refused);
     CHECK(batch ? refused > refused_calls : !refused);
     CHECK(none > 0 && failed > 0);
-    if (bad) dprintf(2, "%s\n", l ? l : "(no such line)");
+    CHECK(strstr(log_text(), batch ? "batch on, pieces " : "batch off, pieces "));
+    CHECK(!strstr(log_text(), "  pkt size: no strips,") == !one_slice);
+    if (bad) dprintf(2, "pieces %u, refused %u of %u, unanswered %u, failed %u\n", pieces, ref, refused, none, failed);
+    unlink(path);
+    return bad != 0;
+}
+
+// Ring Cap at its tightest and a radio that does not keep up: trips, pictures over
+// the target's size, a backlog and the climb back, all at once, and now and then the
+// target itself going down.
+static int pace(void) {
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/ka-pace-%d", (int)getpid());
+    log_to(path);
+    CHECK(bbc_hello() > 0 && !bbc_open(&radio_video, 0, 3, 5, 0x800, NULL, NULL));
+    fps = src_fps = 60;
+    CHECK(!video_start());
+    WAIT(slices_done > 4);
+    video_set_ring_cap(4);
+    stepping = 1;
+    for (int i = 0; i < 6000 && (steps[6] < 12 || steps_paused[1] < 4 || steps[3] < 3 || steps[4] < 3); i++) {
+        slow_us = i / 40 % 2 ? 40000 : 0;      // 0.4 s it does not, 0.4 s it does
+        tgt_kbps = i % 50 < 3 ? 3000 : TGT_KBPS;    // under the least the rate goes to here
+        usleep(10000);
+    }
+    CHECK(steps[6] >= 12 && steps_paused[1] >= 4 && steps[3] >= 3 && steps[4] >= 3);
+    CHECK(!unstamped);
+    CHECK(!too_close);
+    if (bad) dprintf(2, "steps: climb %u, target %u, own %u (%u paused), trips %u; %u off the clock, %u too close\n",
+                     steps[3], steps[4], steps[1], steps_paused[1], steps[6], unstamped, too_close);
     unlink(path);
     return bad != 0;
 }
 
 int main(void) {
-    const pid_t off = fork();
-    if (!off) _exit(run(0));
-    const int on = run(1);
-    int st = 0;
-    waitpid(off, &st, 0);
-    dprintf(2, "send path: %s\n", on || st ? "FAILED" : "ok, back to back and one at a time");
-    return on || st;
+    int st, failed = 0;
+    for (int k = 0; k < 4; k++)
+        if (!fork()) _exit(k < 3 ? run(k != 1, k == 2) : pace());
+    while (wait(&st) > 0) failed |= st;
+    dprintf(2, "send path: %s\n", failed ? "FAILED" : "ok: back to back, one at a time, without strips, and the rate's steps under Ring Cap");
+    return failed != 0;
 }

@@ -388,8 +388,9 @@ int video_send_window(void) {
 // thread calls it. A resume enables directly only where nothing else
 // holds the input paused.
 static void ring_cap_poll(void) {
+    static int trim_owed;                  // a trip's trim, not taken yet
     int cap = ring_cap_ms;
-    if (!cap && !ringcap.paused) return;   // off, and holding nothing: today
+    if (!cap && !ringcap.paused) { trim_owed = 0; return; }   // off, and holding nothing: today
     uint64_t now = mono_us();
     uint64_t head_t = 0;
     int64_t head_age = ring_head_t_got(&head_t) && now > head_t
@@ -399,7 +400,8 @@ static void ring_cap_poll(void) {
     uint64_t chip_age = chip >= 0 && now - chip_sample_us < 50000
                             ? ringcap_chip_age_us(chip, radio_tgt_bitrate(), fps) : 0;
     int act = ringcap_eval(&ringcap, cap, head_age, ring_count(), chip_age, now);
-    if (!act) return;
+    if (act & RINGCAP_VENC_DOWN) trim_owed = 1;
+    if (!act && !trim_owed) return;
     static uint64_t last_log_us;
     int log_it = now - last_log_us >= 1000000;   // trip lines at most 1/s
     if (act & RINGCAP_PAUSE) {
@@ -416,11 +418,14 @@ static void ring_cap_poll(void) {
                    cap, head_age > 0 ? head_age / 1000.0 : 0.0, chip_age / 1000.0,
                    ring_count());
         }
-        if (act & RINGCAP_VENC_DOWN) {
-            __atomic_add_fetch(&ringcap_venc_downs, 1, __ATOMIC_RELAXED);
-            rate_pace.last_us = now;
-            venc_down(6);
-        }
+    }
+    // The trip's trim, the input paused by now: one of the steps (ringcap_step),
+    // so where the last was less than 100 ms ago it comes when that is up, or
+    // with the resume.
+    if (trim_owed && ringcap_step(&rate_pace, ringcap.paused, now)) {
+        trim_owed = 0;
+        __atomic_add_fetch(&ringcap_venc_downs, 1, __ATOMIC_RELAXED);
+        venc_down(6);
     }
     if (act & RINGCAP_RESUME) {
         uint64_t held_ms = (now - ringcap.pause_since_us) / 1000;
@@ -637,6 +642,9 @@ static void *read_thread(void *arg) {
                 cnt = 1;
             }
         } else if (want < cur) {
+            // The target itself went down (the link's rate, a cap): followed at
+            // once, paused or not, and the next step counts from it.
+            rate_pace.last_us = mono_us();
             set_venc_bitrate(0, video_byte_cap() ? want : (int)(want * 0.7), 4); // bytecap: no 0.7 undershoot under SOFT floor
             cnt = 0;
         } else {
@@ -908,7 +916,7 @@ static void *read_thread(void *arg) {
             if (f.frame_end) {
                 int tgt = radio_tgt_bitrate();
                 uint32_t lim = (uint32_t)((int)(tgt / (fps * 8.0) * 1024.0)) * 12 / 10;
-                if (p_bytes > lim) {
+                if (p_bytes > lim && ringcap_step(&rate_pace, ringcap.paused, mono_us())) {
                     if (video_verbose) printf("video: bitrate down, picture of %u bytes over the target %u\n", p_bytes, lim);
                     venc_down(1);
                 }

@@ -127,9 +127,9 @@ tests/run: $(TEST_SRCS) $(TEST_HDRS)
 # The send path as the unit runs it (video.c, ring.c, stats.c, client.c) on a
 # radio library, an encoder and a radio of its own: how the parts above are put
 # to use, not the parts.
-SEND_SRCS = tests/wiring/send.c $(SRC_DIR)/video/video.c $(SRC_DIR)/video/ring.c $(SRC_DIR)/video/stats.c \
+SEND_SRCS = tests/wiring/send.c $(SRC_DIR)/video/ring.c $(SRC_DIR)/video/stats.c \
 	$(SRC_DIR)/radio/client.c $(SRC_DIR)/app/settings.c
-.build/tests/send: $(SEND_SRCS) $(TEST_HDRS)
+.build/tests/send: $(SEND_SRCS) $(SRC_DIR)/video/video.c $(TEST_HDRS)
 	@mkdir -p .build/tests
 	$(HOSTCC) -O1 -g -Wall -Wextra -pthread -D_GNU_SOURCE -DKA_PLATFORM_AR9311 -Itests/wiring -I$(SRC_DIR) -Iprotocol \
 		-o $@ $(SEND_SRCS) -lm
