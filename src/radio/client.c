@@ -56,8 +56,8 @@ static int connect_host(void) {
     const int asked = env_int("KA_REPLY_PRIO", REPLY_PRIO), prio = reply_prio(asked);
     int policy = SCHED_OTHER, before = 0, e = 0;
     struct sched_param was = { 0 }, sp = { .sched_priority = prio };
-    if (prio != (asked < 0 ? 0 : asked))
-        printf("sched: radio replies: KA_REPLY_PRIO %d is outside %d-%d, taken as %d\n",
+    if (prio != asked)
+        printf("sched: radio replies: KA_REPLY_PRIO %d IS NEITHER 0 NOR %d-%d, TAKEN AS %d\n",
                asked, REPLY_PRIO_MIN, REPLY_PRIO_MAX, prio);
     if (prio) {
         before = threads_at(prio);
@@ -127,6 +127,20 @@ static void *reader(void *arg) {
     return NULL;
 }
 
+// Each piece's answer, from the library on the writing thread. A call that comes
+// back short is one count however many pieces of it the radio refused: up to
+// seven behind the first, on a radio that queues one.
+static void on_piece(int fd, uint32_t len, int32_t taken, uint64_t ns, void *arg) {
+    (void)fd; (void)ns;
+    bbc_sock *s = arg;
+    pthread_mutex_lock(&s->mtx);
+    s->pieces++;
+    if (taken > 0) s->cut += (uint32_t)taken < len;
+    else if (taken <= -256) s->refused++;      // the radio's own codes: -263, -264
+    else s->unanswered++;                      // -ETIMEDOUT and the like
+    pthread_mutex_unlock(&s->mtx);
+}
+
 int bbc_open(bbc_sock *s, int slot, int bb_port,
              uint32_t tx_buf, uint32_t rx_buf, bbc_rx_cb rx, void *rx_arg) {
     memset(s, 0, sizeof(*s));
@@ -145,6 +159,7 @@ int bbc_open(bbc_sock *s, int slot, int bb_port,
     s->fd = fd;
     pthread_mutex_init(&s->mtx, NULL);
     pthread_cond_init(&s->cv, NULL);
+    arlink_socket_on_write(fd, on_piece, s);
     s->alive = 1;
     if (pthread_create(&s->reader, NULL, reader, s)) {
         s->alive = 0;
@@ -232,13 +247,13 @@ int bbc_write_async(bbc_sock *s, const void *data, uint32_t len, int window, int
     return off ? (int)off : -1;
 }
 
-int bbc_take_latencies(bbc_sock *s, int *out, int max, uint32_t *partial, uint32_t *lost) {
+int bbc_take_latencies(bbc_sock *s, int *out, int max, bbc_write_counts *counts) {
     pthread_mutex_lock(&s->mtx);
     int n = s->nlat < max ? s->nlat : max;
     memcpy(out, s->lat_us, n * sizeof(int));
     s->nlat = 0;
-    if (partial) { *partial = s->partial; s->partial = 0; }
-    if (lost) { *lost = s->lost; s->lost = 0; }
+    *counts = (bbc_write_counts){ s->partial, s->lost, s->pieces, s->refused, s->cut, s->unanswered };
+    s->partial = s->lost = s->pieces = s->refused = s->cut = s->unanswered = 0;
     pthread_mutex_unlock(&s->mtx);
     return n;
 }

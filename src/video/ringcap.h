@@ -105,13 +105,20 @@ static inline int ringcap_eval(ringcap_state *s, int cap_ms, int64_t head_age_us
 }
 
 // The read thread's own steps of the rate - the climb towards the target, the
-// trims at a backlog - are paced by counting its passes, one a slice. With the
-// input paused there are no slices, only the resume's empty looks every 2 ms:
-// counted alone, a backlog of 10-15 would take the rate to its floor in some
-// 280 ms. So paused, a step also waits until this long after the last one.
+// trims at a backlog of its own and at a relay's, Ring Cap's at a trip - are
+// paced by counting its passes, one a slice. With the input paused there are no
+// slices, only the resume's empty looks every 2 ms: counted alone, a backlog of
+// 10-15 would take the rate to its floor in some 280 ms. So paused, a step also
+// waits until this long after the last one, whichever of them it was. (The send
+// thread's trim at the radio's backlog is not one of them: it comes with a
+// slice sent, once in 50 ms at the most, paused or not.)
 #define RINGCAP_STEP_US 100000
-static inline int ringcap_step_ok(int paused, uint64_t since_us) {
-    return !paused || since_us >= RINGCAP_STEP_US;
+typedef struct { uint64_t last_us; } ringcap_pace;
+// A step now? Yes takes it: ask last, when everything else is for it.
+static inline int ringcap_step(ringcap_pace *p, int paused, uint64_t now_us) {
+    if (paused && now_us - p->last_us < RINGCAP_STEP_US) return 0;
+    p->last_us = now_us;
+    return 1;
 }
 
 // The send thread's backstop: with a cap on, a head slice this old drops

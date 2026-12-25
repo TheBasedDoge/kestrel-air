@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "camera/image.h"
+#include "common/clock.h"
 #include "imu/imu.h"
 #include "radio/radio.h"
 #include "video/video.h"
@@ -380,7 +381,7 @@ static uint64_t pr_end;
 static int pr_running;
 static bytecap_window bc_win;
 static int pr_lat[1024], pr_nlat;
-static uint32_t pr_partial, pr_lost;
+static bbc_write_counts pr_writes;
 #define WINDOW_US 5000000
 
 // One window's 5 s lines, and the window empty again for its next turn.
@@ -745,19 +746,16 @@ static void tstat_print(tstat_win *w, uint64_t end) {
                 w2_50 = tstat_pct_sorted(ts.pkt_w2, ts.npkt_w2, 500) / 1000.0;
                 w2_95 = tstat_pct_sorted(ts.pkt_w2, ts.npkt_w2, 950) / 1000.0;
             }
-            // Back to back, a write the radio took only part of is one it
-            // refused: its queue was full, and the rest was sent again.
-            char batch[48] = "off";
-            if (bbc_write_batch()) snprintf(batch, sizeof(batch), "on, %u refused, %u failed", pr_partial, pr_lost);
             say("  pkt size: strip len KB p50 %.1f/%.1f/%.1f/%.1f p95 %.1f/%.1f/%.1f/%.1f max %.1f, "
                    "over-write-max %u/%u/%u/%u of %u, tail B p50 %d p95 %d, "
                    "write ms 1-write p50 %.2f p95 %.2f (n=%d) 2-write p50 %.2f p95 %.2f (n=%d), "
-                   "batch %s\n",
+                   "batch %s, pieces %u: %u refused, %u cut, %u unanswered; calls: %u short, %u failed\n",
                    p50[0], p50[1], p50[2], p50[3],
                    p95[0], p95[1], p95[2], p95[3], mx / 1024.0,
                    ts.pkt_over[0], ts.pkt_over[1], ts.pkt_over[2], ts.pkt_over[3],
                    tot, tail50, tail95, w1_50, w1_95, ts.npkt_w1,
-                   w2_50, w2_95, ts.npkt_w2, batch);
+                   w2_50, w2_95, ts.npkt_w2, bbc_write_batch() ? "on" : "off",
+                   pr_writes.pieces, pr_writes.refused, pr_writes.cut, pr_writes.unanswered, pr_writes.partial, pr_writes.lost);
             ts.npkt[0] = ts.npkt[1] = ts.npkt[2] = ts.npkt[3] = 0;
             ts.pkt_over[0] = ts.pkt_over[1] = ts.pkt_over[2] = ts.pkt_over[3] = 0;
             ts.npkt_tail = ts.npkt_w1 = ts.npkt_w2 = 0;
@@ -775,9 +773,10 @@ static void tstat_print(tstat_win *w, uint64_t end) {
         tstat_line(name, ts.phase, ts.nph);
         ts.nph = 0;
     }
-    if (video_send_window() > 1 && (pr_nlat || pr_partial || pr_lost)) {
+    if (video_send_window() > 1 && (pr_nlat || pr_writes.partial || pr_writes.lost)) {
         tstat_line("write -> radio ack", pr_lat, pr_nlat);
-        if (pr_partial || pr_lost) say("  %u partial acknowledgements, %u writes never acknowledged\n", pr_partial, pr_lost);
+        if (pr_writes.partial || pr_writes.lost)
+            say("  %u partial acknowledgements, %u writes never acknowledged\n", pr_writes.partial, pr_writes.lost);
     }
     if (imu_dev) {
         static uint64_t last_samples, last_sei_bytes;
@@ -796,6 +795,28 @@ static void tstat_print(tstat_win *w, uint64_t end) {
     text_out();
 }
 
+// Nobody is in the window any more. Said where it takes a second, and again
+// every five (a video thread stuck in the middle of a figure, or one that left
+// it without a word): what it holds is not printed while somebody may write it,
+// and no other window is until it is.
+static int win_free(tstat_win *w) {
+    static uint64_t since, said;
+    const int in = __atomic_load_n(&w->users, __ATOMIC_SEQ_CST);
+    const uint64_t now = mono_us();
+    if (!in) {
+        if (said) printf("video: the timing window is free after %.1f s, its lines follow\n", (now - since) / 1e6);
+        since = said = 0;
+        return 1;
+    }
+    if (!since) since = now;
+    if (now - (said ? said : since) >= (said ? 5000000u : 1000000u)) {
+        said = now;
+        printf("video: NO TIMING LINES: %d thread%s still in the window handed over %.1f s ago\n",
+               in, in > 1 ? "s" : "", (now - since) / 1e6);
+    }
+    return 0;
+}
+
 static void *print_thread(void *arg) {
     (void)arg;
     // Never real-time, whoever started it.
@@ -807,7 +828,7 @@ static void *print_thread(void *arg) {
         tstat_win *w = pr_win;
         const uint64_t end = pr_end;
         pthread_mutex_unlock(&pr_mtx);
-        while (__atomic_load_n(&w->users, __ATOMIC_SEQ_CST)) usleep(1000);     // win_enter
+        while (!win_free(w)) usleep(1000);
         tstat_print(w, end);
         pthread_mutex_lock(&pr_mtx);
         pr_win = NULL;
@@ -839,22 +860,23 @@ static void tstat_hand_over(tstat_win *w, uint64_t end) {
         next->tdd_period_us = ts.tdd_period_us;
         next->tdd_vlen_us = ts.tdd_vlen_us;
         video_byte_cap_window_take(&bc_win);
-        pr_nlat = bbc_take_latencies(&radio_video, pr_lat, 1024, &pr_partial, &pr_lost);
-        if (pr_running) {
-            __atomic_store_n(&cur, next, __ATOMIC_RELEASE);
-            pr_win = w;
-            pr_end = end;
-            pthread_cond_signal(&pr_cv);
-        } else {
-            tstat_print(w, end);
-            ts.t0 = end;
-        }
+        pr_nlat = bbc_take_latencies(&radio_video, pr_lat, 1024, &pr_writes);
+        __atomic_store_n(&cur, next, __ATOMIC_RELEASE);
+        pr_win = w;
+        pr_end = end;
+        if (pr_running) pthread_cond_signal(&pr_cv);
     }
     pthread_mutex_unlock(&pr_mtx);
 }
 
 void tstat_add(uint64_t pts, uint64_t got, uint64_t start, uint64_t end, int last_slice, int strip,
                int pic_seq) {
+    // No thread to print: this one does, at the first slice that finds nobody
+    // left in the window handed over - the same rule, and no waiting.
+    if (!pr_running && pr_win && win_free(pr_win)) {
+        tstat_print(pr_win, pr_end);
+        pr_win = NULL;
+    }
     TS_NOW;
     if (pic_seq >= 0) {
         if (ts.seq_first < 0) ts.seq_first = pic_seq;
